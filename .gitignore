@@ -1,0 +1,28 @@
+# Build outputs
+/bin/
+/dist/
+/target/
+*.exe
+*.test
+*.out
+coverage.*
+
+# Go
+vendor/
+go.work
+go.work.sum
+
+# Rust
+**/*.rs.bk
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.swp
+
+# Local secrets / scratch
+.env
+*.local
+/tmp/
