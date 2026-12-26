@@ -41,7 +41,7 @@ Aegress 的差异点是把这些能力收敛成一个 **Kubernetes 原生、身�
 | 凭证经纪 | 用域内身份 **换取** 预先注册或动态申领的凭证：Static Secret、OAuth2 Client Credentials、RFC 8693 Token Exchange、RFC 7523 JWT Bearer、SSO refresh token（单写者轮换）、实验性 WAG |
 | 凭证注入 | 在 gateway 内按精确域名 + 子路由前缀 + HTTP method 绑定，注入请求头；凭证只存在于 gateway 内存，负载只能看到占位符或什么都不看到；上游 401 不盲目重放，缺失凭证 fail-closed |
 | 可选发送方约束 | 对支持的上游启用 DPoP（RFC 9449）或 mTLS 绑定令牌（RFC 8705）：gateway CDP 持有证明密钥/客户端证书并逐请求生成证明；provider 字段 `senderConstraint: none\|dpop\|mtls`，默认关闭，启用后失败 fail-closed，缓存键纳入约束模式 |
-| 控制面分发 | Go 控制面把策略/JWKS/凭证配置/证书编译为版本化快照，经 mTLS gRPC 双向流 watch 由数据面订阅、控制面推送；ACK/NACK、心跳、`valid_until` 过期 fail-closed；数据面不直接访问 Kubernetes API |
+| 控制面分发 | Go 控制面把策略/JWKS/凭证配置/证书按 namespace/provider/JWKS/每 gateway 拆成内容寻址块，经 mTLS gRPC 双向流 watch 做**块级增量推送 + zstd 压缩 + Manifest 提交**：只发 gateway 缺失的脏块，未变化块跨版本/重连/leader 切换复用；ACK/NACK、心跳、`valid_until` 过期 fail-closed；数据面不直接访问 Kubernetes API |
 | 可观测与性能剖析 | 分阶段低基数指标 + 稳定命名 trace span + 慢请求日志；Go 控制面预留 `pprof`/`runtime/metrics`，Rust 数据面预留 `pprof-rs` CPU 剖析、`tokio-metrics`、jemalloc 堆剖析与可选 Pyroscope 持续剖析推送；剖析端点默认关闭、仅集群内访问 |
 | 凭证复用模型 | `CredentialProvider`（怎么取）→ `CredentialSet`（一组注入绑定）→ `CredentialRuleSet`（可复用的匹配规则集：精确域名/路径前缀/method）→ `EgressPolicy`（L7 ACL 引用规则集） |
 | L7 黑白名单 | 设定即白名单：allow 规则授权、deny 规则拦截，**deny 永远优先于 allow**，未匹配默认拒绝；支持 `audit` 影子模式、TLS passthrough、MCP/JSON-RPC 工具级匹配 |
@@ -87,7 +87,7 @@ flowchart LR
 
 ## 关键架构决策（详见 ADR）
 
-1. **控制面 Go，数据面 Rust**：CRD、Admission Webhook、CA、Kubernetes watch、gRPC 快照分发全部用 Go；TLS MITM、策略匹配、凭证换取/缓存、redirector、init helper 全部用 Rust 编译为原生二进制。控制面以 leader 为单写者编译版本化快照，通过 **mTLS gRPC 双向流 watch** 推送给数据面（数据面订阅、ACK/NACK、心跳与续租，`valid_until` 过期 fail-closed），数据面不直接 watch Kubernetes API。见 [ADR-0001](docs/adr/0001-go-control-plane-rust-data-plane.md)。
+1. **控制面 Go，数据面 Rust**：CRD、Admission Webhook、CA、Kubernetes watch、gRPC 快照分发全部用 Go；TLS MITM、策略匹配、凭证换取/缓存、redirector、init helper 全部用 Rust 编译为原生二进制。控制面以 leader 为单写者编译**内容寻址分块的版本化快照**（`POLICY`/`CREDENTIAL`/`CREDENTIAL_TOKEN`/`IDENTITY_JWKS`/`GATEWAY_TLS`），通过 **mTLS gRPC 双向流 watch** 只推送 gateway 缺失的块 + `SnapshotManifest`（zstd 压缩；数据面回 ACK/NACK/缺块请求、心跳与续租，`valid_until` 过期 fail-closed）；数据面不直接 watch Kubernetes API，重连/leader 切换通过 `known_block_digests` 复用已有块。见 [ADR-0001](docs/adr/0001-go-control-plane-rust-data-plane.md)。
 2. **拒绝 in-process WASM / 动态脚本插件**：策略字段是强类型、非图灵完备的声明式匹配器（精确/单标签通配 host、路径前缀、method、MCP 工具名），由 Rust 原生数据结构直接匹配；不引入 WASM 线性内存、插件生命周期与 ABI 兼容性风险。见 [ADR-0002](docs/adr/0002-no-wasm-native-policy-engine.md)。
 3. **身份与凭证分离（PDP / CDP）**：PDP 只产出 allow/deny 决策与“需要哪些凭证”的引用，永远不接触凭证值；CDP 只按已批准的引用解析并注入凭证，不做策略判断。两者在代码中是独立 crate，保留拆分为独立进程/服务的边界。凭证经纪采用 CB4A Model A（Proxy Gateway）；发送方约束（DPoP / mTLS 绑定令牌）作为默认关闭的可选 provider 能力，启用后由 CDP 内存持有证明密钥/证书并 fail-closed。见 [ADR-0003](docs/adr/0003-identity-and-credential-brokerage.md)。
 4. **Cilium 管 L4，Aegress 管 L7 + 凭证**：不重复实现全局 L4 防火墙；托管 Pod 的 CNP 只允许 DNS + gateway，使 L3/L4 绕过在 CNI 层就失败；不对托管 Pod 叠加 Cilium L7 Envoy 规则。见 [ADR-0004](docs/adr/0004-cilium-l4-aegress-l7.md)。
@@ -102,7 +102,7 @@ flowchart LR
 | [设计 01：身份与凭证经纪](docs/design/01-identity-and-credentials.md) | 域内身份验签、Token Exchange、刷新与缓存、CRD 草案（Provider / Set / RuleSet）、可选发送方约束（DPoP / mTLS 绑定令牌）、交互式 SSO 的边界 |
 | [设计 02：L7 策略模型](docs/design/02-policy-model.md) | 黑白名单语义、TLS 拦截判定、凭证规则集精确绑定、MCP 匹配、YAML 示例、与参考项目的取舍 |
 | [设计 03：Rust 数据面与稳定性](docs/design/03-data-plane.md) | rustls/hyper/rcgen 数据面结构、LLM/SSE 快速透传、透明拦截、动态证书缓存、长稳设计（有界一切）、拒绝 WASM 的具体理由、可观测性与性能剖析（pprof-rs/jemalloc/tokio-metrics/Pyroscope）、性能与测试策略 |
-| [设计 04：Go 控制面与 Cilium 集成](docs/design/04-control-plane-and-cilium.md) | 控制面组件与 leader 单写者、Webhook 注入细节、CA/CSR/轮换、Snapshot proto 与 gRPC watch 推送/ACK/NACK/续租、Refresh 单写者、控制面 pprof/Pyroscope、Cilium 责任矩阵与 CNP 模板、两种模式注意点 |
+| [设计 04：Go 控制面与 Cilium 集成](docs/design/04-control-plane-and-cilium.md) | 控制面组件与 leader 单写者、Webhook 注入细节、CA/CSR/轮换、Snapshot 分块与 Manifest proto、gRPC watch 增量推送/压缩/ACK/NACK/续租、Refresh 单写者、控制面 pprof/Pyroscope、Cilium 责任矩阵与 CNP 模板、两种模式注意点 |
 | [设计 05：安全、可靠性与路线图](docs/design/05-security-reliability-roadmap.md) | 沙箱威胁模型、fail-closed 语义、可观测性与剖析边界、分阶段路线图、验收标准、待确认问题 |
 | [ADR 目录](docs/adr/README.md) | 5 个关键架构决策记录（Go/Rust 分工与 gRPC 快照 watch、无 WASM、凭证经纪与发送方约束、Cilium 分工、deny 优先） |
 

@@ -382,13 +382,29 @@ message RenewResponse {
 - **失败语义**：bootstrap token 无效/CSR 非法 → 拒绝并有审计日志；controller 不可达 → 指数退避重试（1s→30s + jitter）；已运行 gateway 续签失败时继续使用未过期证书，到期后拒绝新连接并用 bootstrap token 重新 Enroll（若 token 仍有效）。
 - 备选增强（待确认）：用 gateway Pod 的 projected ServiceAccount token + TokenReview 替代静态 bootstrap token（消除长期 Secret），或由外部 SPIRE 签发 gateway 证书。
 
-## 6. Snapshot 编译与 gRPC watch 推送
+## 6. Snapshot 编译与 gRPC watch 增量块推送
 
-### 6.1 编译输入、输出与版本
+> **推送体积优化**：快照采用 **内容寻址分块（block-level CAS）+ Manifest 提交 + zstd 压缩** 的增量推送模型。数据面只接收它当前不持有的块；未变化块跨版本、跨 gateway、跨 leader 重启复用。
+
+### 6.1 编译输入、分块与输出
 
 **输入**：informer cache 中的全部有效资源（经 §3/设计 02 §6 校验后）、Secret 值（`staticSecret`、client secret/private key、sender constraint 密钥/证书）、`IdentityProvider` 及最新 JWKS、`AegressGateway` 中每个 gateway 的当前证书材料、Refresh Lifecycle Manager 产出的当前 SSO access token。
 
-**输出**（每条 gateway 流收到的 `Snapshot` 包含公共部分 + 该 gateway 专属 TLS 材料）：
+**分块（Block）策略**：每个块是独立、确定性序列化的不可变字节串，以 `digest = SHA-256(uncompressed_bytes)` 作为块 ID（内容寻址）：
+
+| BlockKind | 分块粒度 | 典型内容 | 更新触发 |
+| --- | --- | --- | --- |
+| `POLICY` | 每 namespace 一块（`scope=policy:<ns>`） | 该 namespace 通过校验的 EgressPolicy 编译结果、CredentialRuleSet 解析后的引用索引 | 该 namespace 策略/规则集/引用变化 |
+| `CREDENTIAL` | 每 provider 一块（`scope=cred:<ns>/<provider>`） | Provider 配置、client auth 材料、staticSecret 值、senderConstraint 私钥/证书 | 对应 provider/Secret/密钥变化 |
+| `CREDENTIAL_TOKEN` | 每 refresh provider 一块（`scope=cred-token:<ns>/<provider>`） | Refresh Manager 当前 SSO access token（轮换频繁、体积小） | access token 刷新 |
+| `IDENTITY_JWKS` | 每 IdentityProvider 一块（`scope=jwks:<name>`） | issuer、audience、JWKS 公钥、subject 映射 | JWKS/Provider 变化 |
+| `GATEWAY_TLS` | 每 gateway 一块（`scope=tls:self`） | 该 gateway 的 serving 证书链 + MITM 中间 CA 证书链（不含私钥） | 注册/续签/CA 轮换 |
+
+- namespace 是策略与凭证引用的自然边界（v1 凭证引用同 namespace，IdentityProvider 按名称全局引用），按 namespace/provider/JWKS/每 gateway 分块可把一次变更影响的块数限制在常数级（通常 1–3 块 + manifest）；空块不生成。
+- **确定性序列化**：块内 protobuf 显式排序字段/列表（不使用 map 迭代顺序），同一输入必得同一 digest，便于跨版本、跨 gateway、跨 leader 重启复用与按需重建。
+- 块粒度可配置（`snapshot.blockPartition: namespace|provider|global`，默认按上表）；全局单块便于实现但推送体积大，作为兼容/降级选项保留。
+
+**输出**：`SnapshotManifest`（提交标记，含版本、`valid_until`、块引用列表、清单摘要）与按需发送的 `SnapshotBlock`（仅当 gateway 尚未持有该 digest）：
 
 ```proto
 syntax = "proto3";
@@ -400,29 +416,41 @@ service SnapshotService {
   rpc WatchSnapshots(stream GatewayMessage) returns (stream ControllerMessage);
 }
 
+enum BlockKind {
+  BLOCK_KIND_UNSPECIFIED = 0;
+  BLOCK_POLICY = 1;
+  BLOCK_CREDENTIAL = 2;
+  BLOCK_CREDENTIAL_TOKEN = 3;
+  BLOCK_IDENTITY_JWKS = 4;
+  BLOCK_GATEWAY_TLS = 5;
+}
+
 message GatewayMessage {
   oneof msg {
     Hello hello = 1;
     SnapshotAck ack = 2;
     SnapshotNack nack = 3;
     Heartbeat heartbeat = 4;
-    RenewalRequest renewal = 5;       // gateway 请求续签证书（带新 CSR 或仅请求新叶）
+    RenewalRequest renewal = 5;
   }
 }
 message Hello {
   string instance_id = 1;
   string gateway_id = 2;
-  uint64 last_applied_version = 3;    // 0 = 首次连接
+  uint64 last_applied_version = 3;
   string build_version = 4;
+  repeated bytes known_block_digests = 5;   // gateway 块缓存中的 digest（≤512；超出/漏报按缺失处理）
 }
 message SnapshotAck {
   uint64 version = 1;
   google.protobuf.Timestamp applied_at = 2;
+  bytes manifest_digest = 3;
 }
 message SnapshotNack {
   uint64 version = 1;
-  string reason = 2;                   // size_exceeded | digest_mismatch | decode_error | version_regression | invalid_bundle
-  string detail = 3;                   // 不含敏感数据
+  string reason = 2;                        // missing_block | digest_mismatch | decompress_error | size_exceeded | version_regression | unsupported_schema | invalid_bundle
+  string detail = 3;                        // 不含敏感数据
+  repeated bytes missing_digests = 4;
 }
 message Heartbeat {
   google.protobuf.Timestamp sent_at = 1;
@@ -439,20 +467,35 @@ message RenewalRequest {
 
 message ControllerMessage {
   oneof msg {
-    Snapshot snapshot = 1;
-    LeaseRenewal lease = 2;
-    EnrollmentMaterial enrollment = 3;   // Renew 响应（新证书 + notAfter）
+    SnapshotBlock block = 1;                 // 内容寻址块（仅发送 gateway 尚不持有的块）
+    SnapshotManifest manifest = 2;           // 提交标记（必须在该版本的块之后到达）
+    LeaseRenewal lease = 3;
+    EnrollmentMaterial enrollment = 4;       // Renew 响应（新证书 + notAfter）
   }
 }
-message Snapshot {
+message BlockRef {
+  bytes digest = 1;                          // SHA-256(uncompressed_bytes)
+  BlockKind kind = 2;
+  string scope = 3;                          // 低敏范围标签：policy:<ns> / cred:<ns>/<provider> / cred-token:<ns>/<provider> / jwks:<name> / tls:self
+  uint32 compression = 4;                    // 0=none | 1=zstd
+  uint64 uncompressed_size = 5;
+  uint64 compressed_size = 6;
+}
+message SnapshotBlock {
+  bytes digest = 1;
+  BlockKind kind = 2;
+  uint32 compression = 3;                    // 0=none | 1=zstd
+  uint64 uncompressed_size = 4;
+  bytes data = 5;                            // 压缩或原始字节；解压后校验 digest
+}
+message SnapshotManifest {
   uint64 version = 1;
   google.protobuf.Timestamp valid_until = 2;
-  bytes digest_sha256 = 3;             // 对 policy_bundle + credential_bundle + gateway_tls_bundle + version + valid_until 计算
-  string bundle_schema = 4;            // "aegress.snapshot.v1alpha1"
-  bytes policy_bundle = 5;             // 策略/JWKS/身份 Provider（protobuf）
-  bytes credential_bundle = 6;         // Provider 配置/Secret 值/Refresh access token（protobuf，仅在内存）
-  bytes gateway_tls_bundle = 7;        // 该 gateway 的 serving 证书链 + MITM 中间 CA 证书链（不含私钥）
-  uint32 compression = 8;              // 0=none；1=zstd（协商后启用）
+  string bundle_schema = 3;                  // "aegress.snapshot.v1alpha1"
+  bytes manifest_digest = 4;                 // 对按 digest 排序的 BlockRef 列表 + version + schema 的规范化编码取 SHA-256
+  repeated BlockRef blocks = 5;              // 该 gateway 当前应加载的完整块集合（公共块 + 自己的 TLS 块）
+  uint64 total_uncompressed_size = 6;
+  uint64 total_compressed_size = 7;
 }
 message LeaseRenewal {
   uint64 version = 1;
@@ -466,23 +509,32 @@ message EnrollmentMaterial {
 }
 ```
 
+**推送规则（块先行、Manifest 提交）**：
+
+1. controller 对每条 gateway 流维护 `known_digests`（Hello 的 `known_block_digests` + 本次流已成功发送的块）；新 manifest 计算后，只发送不在该集合中的块，随后发送 `SnapshotManifest` 作为提交点。
+2. 块消息自描述（digest/kind/压缩信息）；不同版本的部分块可以交错到达，gateway 按 digest 放入 staging/块缓存；只有收到并成功应用 Manifest 时运行时才切换。
+3. 若 controller 发送旧版本块的过程中又产生新版本，直接切换为最新 manifest 的缺失块集合（已发送块仍在 gateway staging/缓存中，按 digest 复用）；每流待发队列只保留最新 manifest 的缺失块 + manifest。
+4. `valid_until` 变化不改变块集合，续租只发 `LeaseRenewal`；manifest 的块集合/内容变化才递增 `version`。
+
 **编译算法**（leader）：
 
 1. 从 informer cache 快照当前全部相关对象（记录每个对象的 `resourceVersion` / `generation`）。
-2. 逐资源执行 §3.2 / 设计 02 §6 的语义校验；无效资源写 `Invalid` 状态并记录 event；依赖无效资源的策略一并无效。
-3. 解析 Secret：检查标签 `aegress.io/credential=true`、同 namespace、key 存在；把 Secret 值读入内存并 `secrecy` 包装（只在编译期短暂存在）；构造 `CredentialBundle`（Provider 配置 + client auth secret + staticSecret 值 + senderConstraint 密钥/证书 + Refresh Manager 当前 access token）。
-4. 拉取/使用缓存的 JWKS，构造 `PolicyBundle`（策略索引、规则、allow/deny/passthrough、credential 引用、IdentityProvider、拦截配置无关 —— 拦截在准入时已固化）。
-5. 按固定顺序排序（namespace/name、rule 顺序按声明顺序但匹配语义无序；二进制编码确定性）计算 `digest_sha256`，检查大小上限（默认 16 MiB；policies ≤ 20,000；rules ≤ 200,000）。
-6. 用 `ConfigMap aegress-snapshot-meta`（`data.version` 十进制 uint64）乐观锁分配新版本 `version = old + 1`：读取、`Update` 带 `resourceVersion` 前置条件；冲突则重试一次（期间若输入变化则以新输入重编译）；成功后得到新版本。
-7. 计算 `valid_until = now + snapshotTtl`（默认 5 分钟）。
-8. 发布到 leader 内存中的 `SnapshotStore`（按 gateway 定制 `gateway_tls_bundle`）；唤醒所有已连接 gateway 的推送循环（同 gateway 多次变更合并为“推送最新版本”，旧消息可丢弃）。
-9. 记录指标 `snapshot_version`、`snapshot_compile_duration_seconds`、`snapshot_size_bytes`、`snapshot_compile_errors_total`。
+2. 逐资源执行 §3.2 / 设计 02 §6 语义校验；无效资源写 `Invalid` 状态与 event；依赖无效资源的策略一并无效。
+3. 解析 Secret（标签 `aegress.io/credential=true`、同 namespace、key 存在），值读入内存并 `secrecy` 包装；构造各 `CREDENTIAL` 块；Refresh Manager 当前 access token 构造 `CREDENTIAL_TOKEN` 块（不含 refresh token）。
+4. 拉取/使用缓存的 JWKS，构造 `IDENTITY_JWKS` 块与按 namespace 的 `POLICY` 块；为每个已注册 gateway 构造 `GATEWAY_TLS` 块。
+5. **脏块检测与 BlockStore**：leader 内存维护内容寻址块存储（key = digest，value = 不可变字节 + kind + refcount，总上限默认 64 MiB）。对每个块计算输入指纹（所依赖对象的 resourceVersion/generation + Secret version + JWKS ETag + 刷新 token generation）；指纹未变直接复用旧块（不重新序列化/压缩），变化才重建并计算 digest，再按块大小决定压缩（默认 zstd level 3；小块或无收益时 `compression=0`）。检查上限：单块未压缩 ≤ 8 MiB、manifest 总未压缩 ≤ 16 MiB（policies ≤ 20,000、rules ≤ 200,000）。
+6. 组装每个 gateway 的 `SnapshotManifest`（公共块集合 + 自己的 `GATEWAY_TLS` 块），计算 `manifest_digest` 与 `total_*_size`；若块集合及内容与上一版本完全相同，只续租，不递增 `version`。
+7. 用 `ConfigMap aegress-snapshot-meta`（`data.version` 十进制 uint64）乐观锁分配新版本 `version = old + 1`；计算 `valid_until = now + snapshotTtl`（默认 5 分钟）；冲突重试一次。
+8. 发布到内存 `SnapshotStore`（当前 manifest 表 + 每 gateway 待发缺失块集合），唤醒推流循环；同 gateway 多次变更合并为最新 manifest。
+9. **垃圾回收与安全**：`BlockStore` 保留当前 manifest 引用的块 + 最近 2 个退役版本（总上限 64 MiB，LRU 淘汰；淘汰后需要则重建）；淘汰的敏感块缓冲 `zeroize`（尽力而为）；块只存内存、不落盘。gateway 侧同理（见设计 03 §11）。
+10. 记录指标：`snapshot_version`、`snapshot_compile_duration_seconds`、`snapshot_compile_stage_seconds{stage}`、`snapshot_blocks_rebuilt_total{kind}`、`snapshot_blocks_reused_total{kind}`、`snapshot_manifest_bytes`、`snapshot_block_bytes_sent_total{kind}`、`snapshot_block_cache_bytes`、`snapshot_compile_errors_total{reason}`。
 
 **失败语义**：
 
-- 编译失败（超限/编码错误/JWKS 全缺失等）→ 不递增版本、不推送；更新 `AegressSnapshotStatus`（如 metadata condition 或 metrics/events），已连接 gateway 的 `valid_until` 自然过期后 fail-closed。
-- 某个资源无效 → 只影响它自身及依赖它的策略（不参与编译），其余策略照常编译。
-- 版本号持久化在 `aegress-snapshot-meta`；leader 重启后先读取已有版本再 +1；ConfigMap 丢失时从 `max(已连接 gateway 报告版本)+1` 恢复（若无法确定则按 1 开始并要求 gateway 接受等值/更高版本；文档标注避免删除该 ConfigMap）。
+- 编译失败（超限/编码错误/JWKS 全缺失等）→ 不递增版本、不推送；更新 status/metrics/event；已连接 gateway 在 `valid_until` 过期后 fail-closed。
+- 某个资源无效 → 只影响它自身及依赖它的策略（不参与编译），其余块照常编译。
+- 版本号持久化在 `aegress-snapshot-meta`；leader 重启后先读取版本再 +1；ConfigMap 丢失时从 `max(已连接 gateway 报告版本)+1` 恢复；文档标注避免删除该 ConfigMap。
+- **Leader 切换后的体积优化**：新 leader 从 informer/Secret 重建块；由于块内容寻址且确定性序列化，旧 leader 产生的块 digest 可复现；gateway 重连时在 Hello 中提交 `known_block_digests`，新 leader 跳过 gateway 已持有的块，只发送缺失块 + 新 manifest（通常仅变化部分；`GATEWAY_TLS` 若新 leader 不重签可复用旧块）。
 
 ### 6.2 `WatchSnapshots` 双向流生命周期
 
@@ -492,52 +544,57 @@ sequenceDiagram
   participant S as controller leader gRPC :10444
   participant C as Compiler / Refresh Manager
   G->>S: mTLS (serving cert client auth) + WatchSnapshots
-  G->>S: Hello{instance_id, last_applied_version}
-  S-->>G: Snapshot{version=42, valid_until, digest, bundles}
-  G->>S: SnapshotAck{42}
+  G->>S: Hello{instance_id, last_applied_version, known_block_digests}
+  S-->>G: SnapshotBlock{仅 gateway 缺失的块}
+  S-->>G: SnapshotManifest{version=42, valid_until, manifest_digest}
+  G->>S: SnapshotAck{42, manifest_digest}
   loop 每 10s
     G->>S: Heartbeat{applied_version, stats}
   end
-  C->>S: 输入变化 → 编译 version=43
-  S-->>G: Snapshot{43}
-  G->>S: SnapshotNack{43, reason} 或 SnapshotAck{43}
+  C->>S: 输入变化 → 仅重建脏块 → 编译 version=43
+  S-->>G: SnapshotBlock{仅新/变化块}
+  S-->>G: SnapshotManifest{43}
+  G->>S: SnapshotAck{43} 或 SnapshotNack{43, missing_digests}
   loop 每 2m（版本未变）
     S-->>G: LeaseRenewal{43, new valid_until}
   end
   G->>S: RenewalRequest{CSRs}
   S-->>G: EnrollmentMaterial{新证书}
-  S-->>G: Snapshot{44, 新 gateway_tls_bundle}
+  S-->>G: SnapshotBlock{新 GATEWAY_TLS 块}
+  S-->>G: SnapshotManifest{44}
 ```
 
 规则：
 
 1. **认证**：controller gRPC server 要求 mTLS（客户端证书由 Control CA 签发、EKU ClientAuth）；从客户端证书 URI SAN 提取 `gateway_id`，查询 `AegressGateway` 注册表：不存在/证书指纹不匹配/已过期 → `UNAUTHENTICATED`/`PERMISSION_DENIED`，关闭流并计数。gateway 不信任任何未在快照中出现的东西；controller 不需要额外读取 gateway bearer token。
-2. **Hello 校验**：首条消息必须是 `Hello`（5 秒超时）；`instance_id` 必须与证书 `gateway_id` 对应实例一致（防证书被跨 Pod 复制使用；可选严格模式）；`last_applied_version` 只用于诊断与补发判断。若 `last_applied_version > 当前最新版本`（不应发生；可能是 controller 状态丢失），controller 回到基于当前 `SnapshotStore` 的最新版本推送并在 metrics 告警，gateway 端对低版本 NACK `version_regression` 且不应用。
-3. **首次推送**：流建立后 leader 立即推送当前最新完整快照（即使版本与 `last_applied_version` 相同，也用于刷新 `valid_until` 与确认 gateway 状态）；gateway 若版本相同且 digest 相同则只更新 `valid_until` 并 ACK（不重建运行时）。
-4. **变更推送**：输入变化 → 编译新版本 → 对每条流发送；每 gateway 的发送队列深度仅为 1（只保留最新待发版本，旧版本被覆盖）；若 gateway 读取过慢（writer 阻塞或队列满）→ 关闭该流（释放资源），gateway 自动重连获取最新快照。
-5. **ACK/NACK**：gateway 校验 digest、版本单调性（`version > current` 或同版本 digest 相同）、`valid_until > now`、大小与 schema 后应用并回 ACK；任何失败回 NACK（附 reason），保持旧运行时。controller 记录最后 ACK/NACK 版本、更新 `AegressGateway.status`、递增指标；NACK 后 controller 不自动重发同一版本（避免死循环），等待下次输入变化或 gateway 重连时再发最新；若 NACK 持续且 `valid_until` 过期，gateway 进入 stale 拒绝新请求并令 `/readyz` 503。
-6. **心跳与租约**：gateway 每 10s 发 `Heartbeat`；controller 每 2 分钟（或 `snapshotTtl/2`）对未变化的版本发送 `LeaseRenewal{version, valid_until=now+snapshotTtl}`；gateway 仅当版本等于当前运行时更新 `valid_until` 并 ACK（可通过 `SnapshotAck{version}` 复用）；若租约版本不等于当前版本，gateway 忽略并等待完整快照。controller 30s 未收到心跳视为断流并关闭连接；gateway 5s 未收到任何 controller 消息可发 Ping/Heartbeat（或依赖 TCP keepalive）；断流后 gateway 以指数退避（1s→30s + jitter）重连。
-7. **证书续签**：可在同一流上发 `RenewalRequest`；controller 走与 `Renew` 相同的校验与签发逻辑，将 `EnrollmentMaterial` 直接返回给该流（不走快照），随后在下一次快照（新版本）中带上新的 `gateway_tls_bundle`（若 MITM CA 更新）。gateway 在 serving/MITM 证书 2/3 生命周期前触发；收到新证书后先热替换 TLS 配置，再 ACK 对应快照。
-8. **Leader 切换**：旧 leader 失联 → gateway 已有连接断开进入重连退避；新 leader 从 `aegress-snapshot-meta` 读取版本并 +1 编译推送；gateway 在 `valid_until` 内继续使用旧快照服务。若切换期间超过 `valid_until`，gateway stale 503，重连成功并应用新快照后恢复。
-9. **背压与资源上限**：每流 writer 有界；最大同时连接 gateway 数设上限（如 1000，超出拒绝）；单条消息解码上限 32 MiB；`Snapshot` 超限编译期拒绝；controller 不缓存历史快照（只保留最新公共快照 + 按 gateway 拼装 TLS 部分）。
+2. **Hello 校验**：首条消息必须是 `Hello`（5 秒超时）；`instance_id` 必须与证书 `gateway_id` 对应实例一致（防证书跨 Pod 复制，可选严格模式）；`known_block_digests` 上限 512 个（超出/格式非法按全量缺失处理），仅用于减少重发；`last_applied_version` 用于诊断。若 `last_applied_version > 当前最新版本`（controller 状态丢失），controller 在 metrics 告警并按当前最新 manifest 推送；gateway 对低于当前版本的 manifest NACK `version_regression` 且不应用。
+3. **首次推送**：流建立后 leader 发送当前最新 manifest 中 gateway 缺失的块，随后发送 `SnapshotManifest`；若 manifest 版本与 `manifest_digest` 与 gateway 当前相同，gateway 仅更新 `valid_until` 并 ACK（不重建运行时）；若同版本不同 `manifest_digest`，gateway NACK `invalid_bundle`（controller 异常），保持旧运行时。
+4. **变更推送（增量）**：输入变化 → 编译器只重建脏块 → 新 manifest 只携带变化块的引用 → 对该流仅发送新块（`known_digests` 中已有则跳过）+ manifest；每 gateway 队列深度 1（只保留最新块集合 + manifest）；gateway 读取过慢（writer 阻塞/队列满/块发送超时）则关闭流，gateway 自动重连并按 `known_block_digests` 续传缺失块。
+5. **ACK/NACK**：gateway 校验所有 `BlockRef`：块存在（缓存或 staging）、压缩/解压后大小与声明一致、digest 匹配、kind 合法、总大小不超上限、schema 支持、版本单调（`version > current` 或同版本同 `manifest_digest`）与 `valid_until` 有效，全部通过才构建运行时并 ACK；任何失败 NACK（附 reason；缺块时附 `missing_digests`），保持旧运行时。controller 收到 `missing_block` 时对同一 manifest 补发缺失块 + manifest（不递增 version，最多重试 1 次，之后等待下次变更或重连）；其他 NACK 不自动重发。controller 更新 `AegressGateway.status`；若 NACK 持续且旧快照 `valid_until` 过期，gateway stale 503。
+6. **心跳与租约**：gateway 每 10s 发 `Heartbeat`；controller 每 2 分钟（`snapshotTtl/2`）对未变化版本发送 `LeaseRenewal{version, valid_until=now+snapshotTtl}`；gateway 仅当 version 等于当前运行时更新 `valid_until` 并 ACK（复用 `SnapshotAck{version, manifest_digest}`），版本不一致则忽略并等待 manifest。controller 30s 未收到心跳视为断流；gateway 5s 未收到任何消息可发 Heartbeat 探测（或依赖 TCP keepalive）；断流后指数退避（1s→30s + jitter）重连。
+7. **证书续签**：可在同一流上发 `RenewalRequest`；controller 走与 `Renew` 相同的校验签发逻辑，将 `EnrollmentMaterial` 直接返回该流（不走快照块），随后在下一次 manifest 中带新的 `GATEWAY_TLS` 块（若 MITM CA 更新，则同时改变 `snapshot_version` 与 `GATEWAY_TLS` 块）。gateway 在 serving/MITM 证书 2/3 生命周期前触发；收到新证书先热替换 TLS 配置，再 ACK 对应 manifest。
+8. **Leader 切换**：旧 leader 失联 → gateway 连接断开进入重连退避；新 leader 读取 `aegress-snapshot-meta` 版本并重建/复用块（§6.1），gateway 重连 Hello 带上 `known_block_digests` 后只补发缺失块；`valid_until` 内 gateway 继续服务；若切换超过 `valid_until`，gateway stale 503，应用新 manifest 后恢复。
+9. **背压与资源上限**：每流 writer 有界；最大同时连接 gateway 数上限（如 1000，超出拒绝）；单条 gRPC 消息 ≤ 32 MiB；单块解压后 ≤ 8 MiB、manifest 总未压缩 ≤ 16 MiB；zstd 解压在阻塞池执行并设并发上限（解压炸弹防护：按声明 `uncompressed_size` 限额流式解压）；gateway staging + 块缓存总量 ≤ 32 MiB（当前 manifest 引用的块永不淘汰）；controller BlockStore ≤ 64 MiB 且不持久化历史快照。
 
-### 6.3 Snapshot 内容边界
+### 6.3 Snapshot 内容边界与块缓存
 
-- **包含**：编译后的策略与索引、IdentityProvider 配置与 JWKS 公钥、CredentialProvider 配置与 client auth 材料、staticSecret 值、senderConstraint 私钥/证书、Refresh Manager 当前 access token、每个 gateway 自己的证书链（serving + MITM 中间 CA）。
+- **块集合包含**：编译后的策略与索引（`POLICY`）、IdentityProvider 配置与 JWKS 公钥（`IDENTITY_JWKS`）、CredentialProvider 配置与 client auth 材料、staticSecret 值、senderConstraint 私钥/证书（`CREDENTIAL`）、Refresh Manager 当前 access token（`CREDENTIAL_TOKEN`）、每个 gateway 自己的证书链（`GATEWAY_TLS`）。
 - **不包含**：任何 CA 根私钥、refresh token（只在控制面 Secret 中并由 leader 使用）、bootstrap token、gateway 私钥（只在 gateway 内存）、其他 gateway 的证书。
-- 所有 gateway 都收到同一份 `credential_bundle`（这是 v1 的简化：任何 gateway 必须能服务任意 namespace 的策略）。最小权限增强（按 namespace/策略分片下发凭证、独立 CDP 进程/服务）列为待确认与路线图项。
-- 传输安全：`WatchSnapshots` 全程 mTLS（Control CA），TLS 1.3 优先；无明文回退。controller 端日志不打印 bundle 内容；调试工具 `aegressctl snapshot show` 默认脱敏。
+- 所有 gateway 都收到同一组公共块（v1 的简化：任何 gateway 必须能服务任意 namespace 的策略），各自只多一个 `GATEWAY_TLS` 块。最小权限增强（按 namespace/策略分片下发凭证、独立 CDP 进程/服务）列为待确认与路线图项；分块机制天然支持未来只向指定 gateway 子集下发某些 `CREDENTIAL` 块。
+- 块在 controller 与 gateway 均只存内存，不落盘；gateway 收到但尚未被 manifest 引用的块仅在 staging 中保留，切换 manifest 或超时（30s）后丢弃；被替换的旧块在无在途请求引用后释放并 `zeroize`。
+- 传输安全：`WatchSnapshots` 全程 mTLS（Control CA），TLS 1.3 优先；无明文回退；每块 digest 校验防止损坏/拼接错误。controller 端日志不打印块内容；`aegressctl snapshot show` 默认只展示 manifest/块摘要并脱敏。
 
 ### 6.4 数据面 stale / fail-closed 契约（与控制面协同）
 
 | 状态 | gateway 行为 |
 | --- | --- |
-| 未收到首个快照 | `/readyz` 503；拒绝新连接/新请求（或按 `bootstrapPolicy` 严格拒绝） |
-| 流正常，版本变化 | 校验并 ACK/NACK；ACK 后 `ArcSwap` 原子替换 |
-| 流断开，未超过 `valid_until` | 继续用当前快照服务；重连退避；`/readyz` 增加告警指标 `snapshot_stream_connected=0` |
+| 未收到首个可应用 manifest | `/readyz` 503；拒绝新连接/新请求（或按 `bootstrapPolicy` 严格拒绝） |
+| 流正常，版本变化 | 校验缺失块 + manifest 并 ACK/NACK；ACK 后 `ArcSwap` 原子替换运行时 |
+| 收到块但 manifest 未到/校验失败 | 块留在 staging（有界），继续使用旧运行时 |
+| 流断开，未超过 `valid_until` | 继续用当前运行时服务；重连退避；告警指标 `snapshot_stream_connected=0` |
 | 超过 `valid_until` | 新连接/新请求 503 `policy_stale`；`/readyz` 503；已有 keep-alive 连接不再接受新请求 |
-| 收到 NACK 的版本 | 保持旧快照；若旧快照 `valid_until` 过期同样进入 stale |
-| 重连成功 | Hello 携带 `last_applied_version`；应用最新快照并 ACK 后恢复 |
+| 收到 NACK 的版本 | 保持旧运行时；若旧快照 `valid_until` 过期同样进入 stale |
+| 重连成功 | Hello 携带 `last_applied_version` + `known_block_digests`；只接收缺失块与最新 manifest，ACK 后恢复 |
 
 ## 7. Refresh-token Lifecycle Manager（单写者）
 
@@ -648,7 +705,12 @@ deploy/helm/aegress/
 | `refresh.enabled` | `true` | 启用 Refresh Lifecycle Manager |
 | `senderConstraint.enabled` | `false` | 可选发送方约束（schema 始终存在；未启用时非 `none` Provider 标 Invalid） |
 | `snapshot.ttl` | `5m` | `valid_until` 窗口；`snapshot.renewInterval` 默认 `2m` |
-| `snapshot.maxBytes` | `16Mi` | 编译期大小上限 |
+| `snapshot.maxBytes` | `16Mi` | manifest 总未压缩大小上限 |
+| `snapshot.maxBlockBytes` | `8Mi` | 单块未压缩大小上限 |
+| `snapshot.blockPartition` | `namespace` | 分块粒度：`namespace`（policy 按 ns、credential 按 provider、JWKS 按 provider、TLS 按 gateway；推荐）或 `global`（降级为全局大块） |
+| `snapshot.compression` | `zstd` | 块传输压缩：`zstd`（默认，level 3）或 `none` |
+| `snapshot.blockCacheBytes` | `32Mi` | gateway 块缓存上限（含当前 manifest 常驻块） |
+| `snapshot.controllerBlockStoreBytes` | `64Mi` | controller leader `BlockStore` 内存上限（当前 + 最近 2 个退役版本） |
 | `controller.profiling.enabled` | `false` | 开启 controller `:6060` pprof 监听（需同时放行 profiling NetworkPolicy） |
 | `controller.profiling.pyroscopeURL` | `""` | 可选：Pyroscope 推送地址（如 `http://pyroscope.observability.svc:4040`）；为空则仅暴露拉取端点 |
 | `controller.profiling.blockProfileRate` / `mutexProfileFraction` | `0` | 仅排障时开启（采样开销/锁竞争观测） |
@@ -826,7 +888,7 @@ spec:
 ### 10.1 Controller 指标（低基数）
 
 - `aegress_controller_reconcile_total{kind,result}`
-- `aegress_controller_snapshot_version`、`aegress_controller_snapshot_compile_duration_seconds`、`aegress_controller_snapshot_size_bytes`、`aegress_controller_snapshot_compile_errors_total{reason}`
+- `aegress_controller_snapshot_version`、`aegress_controller_snapshot_compile_duration_seconds`、`aegress_controller_snapshot_compile_stage_seconds{stage}`、`aegress_controller_snapshot_manifest_bytes`、`aegress_controller_snapshot_blocks_rebuilt_total{kind}`、`aegress_controller_snapshot_blocks_reused_total{kind}`、`aegress_controller_snapshot_block_bytes_sent_total{kind}`、`aegress_controller_snapshot_block_store_bytes`、`aegress_controller_snapshot_compile_errors_total{reason}`
 - `aegress_controller_snapshot_gateways_connected`、`aegress_controller_snapshot_ack_total{result}`、`aegress_controller_snapshot_nack_total{reason}`
 - `aegress_controller_enroll_total{result}`、`aegress_controller_renew_total{result}`
 - `aegress_controller_refresh_total{provider,result}`、`aegress_controller_cert_expiry_seconds{kind}`（min across gateways）
@@ -870,4 +932,5 @@ spec:
 7. **Cilium 最低版本与 CNP 字段**：`egressDeny` / `CiliumEgressGatewayPolicy` / hostPort 行为需按目标版本（基线 TBD，建议 Cilium ≥1.15 验证）确认；是否由控制器自动管理 CNP（`cilium.managePolicies`）还是仅提供 Helm 模板？
 8. **Native sidecar 基线**：K8s ≥1.29 为默认前提，classic 模式仅作兼容回退；是否需要在 v1 支持更旧 K8s？
 9. **Webhook 重入策略**：`reinvocationPolicy: Never` 还是 `IfNeeded`（处理其他 mutating webhook 先后顺序）？
-10. **控制面高可用规模**：单 leader 推送所有 gateway 的容量上限（目标 1000 gateway、16 MiB 快照、2m 续租）是否满足首期部署？何时需要按 gateway 分片？
+10. **控制面高可用规模**：单 leader 推送所有 gateway 的容量上限（目标 1000 gateway、16 MiB manifest、2m 续租）是否满足首期部署？何时需要按 gateway 分片？
+11. **增量分块与体积默认值**：分块粒度（namespace/provider/JWKS/每 gateway TLS）与默认值（`blockPartition=namespace`、zstd level 3、单块 8 MiB、gateway 块缓存 32 MiB、controller BlockStore 64 MiB）是否接受？是否需要为极大 namespace 再按 credential rule 或 policy 哈希细分？块缓存是否始终内存-only（不落盘）？

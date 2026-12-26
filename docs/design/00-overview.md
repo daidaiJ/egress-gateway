@@ -96,7 +96,7 @@ Aegress 是运行在 Kubernetes 上的 **面向 Agent 沙箱与运行时的 L7 �
 | K8s API / CRD / Admission | Go 控制面 | controller-runtime watches；CRD OpenAPI 校验 + 控制器编译校验 |
 | CA / 证书签发 / 轮换 | Go 控制面 | 根 CA 私钥只存在于控制面 Secret（建议接 KMS/HSM）；gateway 通过 CSR 获取服务证书与 MITM 中间 CA 证书，中间 CA 私钥在 Rust 进程内生成、不离开 gateway |
 | 策略编译 | Go 控制面（leader 单写者） | 校验引用、合并归属、检测冲突、解析 Secret、产出带版本号与 `valid_until` 的 Snapshot |
-| 快照分发 | Go → Rust：mTLS gRPC 双向流 watch | 数据面订阅、控制面在快照变化时流式推送版本化 Snapshot；数据面回 ACK/NACK、心跳与状态；控制面续租 `valid_until`；数据面不直接 watch K8s API |
+| 快照分发 | Go → Rust：mTLS gRPC 双向流 watch | 数据面订阅；控制面按 **内容寻址分块 + zstd 压缩 + Manifest 提交** 做增量推送（只发 gateway 缺失的块）；数据面回 ACK/NACK、心跳与状态；控制面续租 `valid_until`；数据面不直接 watch K8s API |
 | 身份验签 | Rust 数据面 | 使用快照内的 issuer/JWKS 本地验签，不逐请求访问控制面/IdP/API Server |
 | 策略决策（PDP） | Rust 数据面 | 本地内存索引，无网络调用；`aegress-policy` 不引用任何 secret 类型 |
 | 凭证换取/缓存/注入（CDP） | Rust 数据面 | 仅对 `aegress-credential` 可见；按身份/受众隔离缓存；网络调用只发生在缓存 miss/刷新时，带超时、熔断、并发上限；可选发送方约束（DPoP / mTLS）同样只在 CDP 内存持有证明密钥/证书 |
@@ -119,11 +119,11 @@ Aegress 是运行在 Kubernetes 上的 **面向 Agent 沙箱与运行时的 L7 �
 | `6060/tcp` | controller（可选，默认关闭） | Go `net/http/pprof` 与 profiling 管理端点（仅集群内，见设计 04 §10.3） |
 | `8080/tcp`（Phase 2） | aegress-broker | 交互式 OAuth 回调 / device flow / 管理 API（仅集群内+Ingress） |
 
-### 2.4 控制面 → 数据面：gRPC 双向流 watch 推送（摘要）
+### 2.4 控制面 → 数据面：gRPC 双向流 watch 增量块推送（摘要）
 
-- 数据面启动并通过 `Enroll` 获取证书后，主动拨 controller Service `:10444` 建立 **mTLS gRPC 双向流** `WatchSnapshots`：数据面发送 Hello（`instance_id`、`last_applied_version`）并持续发送 ACK/NACK、心跳与运行状态；控制面在快照变化时推送完整 `Snapshot`（version、`valid_until`、digest、policy bundle、credential bundle、JWKS、证书），版本未变时只续租 `valid_until`。
-- 数据面**不 watch Kubernetes API**，也不依赖 xDS 或逐请求回调；控制面 leader 是快照编译与版本号的唯一写者；快照是完整不可变快照（非增量 diff），数据面校验后原子替换运行时。
-- 失败语义：NACK 时保留旧快照；断流在 `valid_until` 内继续服务，超时 fail-closed；重连使用指数退避并携带 `last_applied_version`。详见 [设计 04](04-control-plane-and-cilium.md)。
+- 数据面启动并通过 `Enroll` 获取证书后，主动拨 controller Service `:10444` 建立 **mTLS gRPC 双向流** `WatchSnapshots`：数据面发送 Hello（`instance_id`、`last_applied_version`、`known_block_digests`）并持续发送 ACK/NACK、心跳与运行状态；控制面在快照变化时先发送 gateway 缺失的 `SnapshotBlock`（仅脏块/新块），再发送 `SnapshotManifest`（version、`valid_until`、块引用列表、`manifest_digest`）作为提交点；版本未变时只续租 `valid_until`。
+- 数据面**不 watch Kubernetes API**，也不依赖 xDS 或逐请求回调；控制面 leader 是快照编译与版本号的唯一写者；快照按 namespace/provider/JWKS/gateway TLS 内容寻址分块（block-level CAS），未变化块跨版本、跨 gateway、跨 leader 重启复用；块传输使用 zstd 压缩；数据面校验所有块摘要后原子替换运行时（`ArcSwap`）。
+- 失败语义：缺块/摘要错误时 NACK（可携带 `missing_digests`，控制面补发同版本缺失块一次）；NACK 保留旧运行时；断流在 `valid_until` 内继续服务，超时 fail-closed；重连使用指数退避并携带 `last_applied_version` 与 `known_block_digests`。详见 [设计 04](04-control-plane-and-cilium.md)。
 
 ## 3. 两种数据面部署模式
 
@@ -170,7 +170,7 @@ Aegress 是运行在 Kubernetes 上的 **面向 Agent 沙箱与运行时的 L7 �
    - 注入层剥离客户端自带的 `Authorization`（防伪造），在 overwrite 模式下设置 `Authorization: Bearer <upstream-token>`；在 placeholder 模式下仅当客户端发送了占位值时才替换。
 10. **上游转发**：gateway 以原始目的 IP:443 建连（rustls 校验上游证书，SNI/Host 使用 `api.openai.com`；上游根证书 = 系统根 + 可选自定义根）；发送注入后的请求；响应流式回传（SSE/分块响应边读边 flush，不整包缓冲）。
 11. **审计与指标**：记录一条结构化审计事件：身份、策略版本、命中规则、动作、域名/路径（不含 query 值）/method、凭证名称（**不含值**）、上游状态码、耗时、字节数；更新 Prometheus 指标。
-12. **变更传播**：若运维随后删除了 `CredentialSet` 或新增了 deny 规则，leader 控制面重新编译 Snapshot，通过数据面订阅的 mTLS gRPC 双向流（watch）推送新版本；gateway 校验摘要、版本单调性与 `valid_until` 后发送 ACK，并原子切换 `ArcSwap` 运行时，后续新请求（包括同一 keep-alive 连接上的新请求）立即按新快照评估；被删除的策略/凭证按 fail-closed 处理（拒绝，而不是“无策略放行”）。若 gateway 暂时无法连接控制面，则在 `valid_until` 宽限期内继续使用最后一个有效快照，超过宽限期后拒绝新请求并令 `/readyz` 失败。
+12. **变更传播**：若运维随后删除了 `CredentialSet` 或新增了 deny 规则，leader 控制面只重建脏块并生成新 `SnapshotManifest`，通过数据面订阅的 mTLS gRPC 双向流（watch）推送新块 + Manifest；gateway 校验块摘要、`manifest_digest`、版本单调性与 `valid_until` 后发送 ACK，并原子切换 `ArcSwap` 运行时，后续新请求（包括同一 keep-alive 连接上的新请求）立即按新快照评估；被删除的策略/凭证按 fail-closed 处理（拒绝，而不是“无策略放行”）。若 gateway 暂时无法连接控制面，则在 `valid_until` 宽限期内继续使用最后一个有效快照，超过宽限期后拒绝新请求并令 `/readyz` 失败。
 
 ### 4.1 LLM / SSE 快速透传路径（设计 stance）
 
@@ -220,7 +220,7 @@ TLS 预检（SNI/host 预检）→ TLS 终止（叶证书缓存命中免签发�
 | 规则无匹配 | 默认拒绝（`default_deny`） |
 | 策略/凭证规则/Secret 被删除或引用失效 | 编译失败或运行时视为缺失；相关请求拒绝（fail-closed），不会“无策略放行” |
 | 所需凭证换取失败/IdP 不可达/超时 | 若规则要求凭证：返回 `503 credential_unavailable`（或 `502` 交换失败），**不转发上游** |
-| gateway 未收到首个快照 / 快照过期超过宽限期 | `/readyz` 失败；监听器拒绝新连接（可配置 `onStaleSnapshot: deny|allow`，默认 deny） |
+| gateway 未收到首个可应用 manifest / manifest 过期超过宽限期 | `/readyz` 失败；监听器拒绝新连接（可配置 `onStaleSnapshot: deny|allow`，默认 deny） |
 | 控制面短暂不可用（宽限期内） | 使用最后一次有效快照继续服务；超过宽限期按上一条处理 |
 | sidecar 无法连接 gateway（gateway 故障/网络策略阻断） | 连接被关闭/拒绝，不回退直连（fail-closed） |
 | init container 失败 | Pod 不启动（避免无保护运行） |
@@ -235,7 +235,7 @@ TLS 预检（SNI/host 预检）→ TLS 终止（叶证书缓存命中免签发�
 3. **有界一切（Bounded Everything）**：连接数、并发流、请求体缓冲、头大小、缓存条目、队列长度、重试次数、日志速率全部可配置上限；过载时显式拒绝（503/429）而非 OOM。
 4. **无动态代码**：无 WASM、无脚本引擎、无运行时表达式；策略模型是封闭的类型化 DSL。
 5. **Fail-closed 优先，显式降级**：安全相关失败一律拒绝；为迁移提供 `audit` 模式与显式的、可审计的 `allow` 开关（见安全文档）。
-6. **原子快照切换**：策略、JWKS、证书、凭证配置都随版本化快照整体替换；不做零散可变全局状态。
+6. **原子快照切换与增量下发**：策略、JWKS、证书、凭证配置按内容寻址分块（block-level CAS），控制面只推送 gateway 缺失的脏块，再由 `SnapshotManifest` 提交完整运行时集合；数据面校验后整体原子替换，不做零散可变全局状态。
 7. **可观测与可剖析性内建（Profiling-ready）**：热路径从一开始就按阶段打点为低基数指标与稳定命名 trace span；Go 控制面预留 `pprof` 与 `runtime/metrics`，Rust 数据面预留 `pprof-rs`/`tokio-metrics`/jemalloc 堆剖析与可选 Pyroscope 推送；剖析端点默认关闭、独立端口、仅集群内可达、单并发限时，且不进入请求热路径。详见设计 03 §10.4、设计 04 §10.3。
 
 ## 9. 预期仓库结构（实现阶段）

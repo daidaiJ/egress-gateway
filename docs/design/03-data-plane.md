@@ -12,7 +12,7 @@
 | HTTP | `hyper`（HTTP/1.1 + HTTP/2 服务端与客户端，配合 `hyper-util`） | 严格解析、流式 body、HTTP/2 多路复用、成熟背压；不自行解析 HTTP |
 | TLS | `rustls` + `tokio-rustls`（crypto provider 二选一：`aws-lc-rs` 默认，`ring` 可选） | 纯 Rust 内存安全、无 OpenSSL 动态库；TLS 1.2/1.3、ALPN；支持动态证书解析器（`ResolvesServerCert`） |
 | 动态证书 | `rcgen`（用本地中间 CA 私钥签发叶证书） | 支持 ECDSA P-256 快速签发；与 rustls 的 `CertifiedKey`/签名 key 集成；叶证书与中间证书链可控 |
-| gRPC / 快照 | `tonic` + `prost`（含 mTLS） | 与 Go 控制面共享 protobuf；双向流推快照 + ACK/NACK + 心跳 |
+| gRPC / 快照 | `tonic` + `prost`（含 mTLS）+ `zstd` | 与 Go 控制面共享 protobuf；双向流做块级增量推送（`SnapshotBlock` + `SnapshotManifest`）、ACK/NACK、心跳与租约；zstd 解压有界且在阻塞池执行 |
 | 序列化 | `serde` / `serde_json`（≤ 必要处），protobuf 承载主要快照数据 | 快照体积小、解析可预测 |
 | 缓存 | 自研有界 LRU+TTL 或成熟有界缓存（如 `moka` 仅用于同步/有界场景） | 必须能精确设上限、TTL、逐出回调、指标；禁止无界 map |
 | 敏感数据 | `secrecy` + `zeroize` | 凭证值不实现 `Debug`/`Display`，drop 时清零；不落盘 |
@@ -26,10 +26,10 @@
 
 ```text
 crates/
-  aegress-common/       PROXY v2 编解码（含 TLV 0xE0 身份 JWT、0xE1 协议版本）、ClientHello SNI 解析、快照类型、指标/审计类型
+  aegress-common/       PROXY v2 编解码（含 TLV 0xE0 身份 JWT、0xE1 协议版本）、ClientHello SNI 解析、快照块/Manifest 编解码与 digest、指标/审计类型
   aegress-policy/       PDP：快照索引、规则匹配、TLS 预检、L7/MCP 评估；无任何 secret 类型
   aegress-credential/   CDP：Provider trait 与内置实现、token cache、singleflight、注入器、可选 sender-constraint 模块（DPoP RFC 9449 / mTLS RFC 8705）
-  aegress-proxy/        gateway 可执行文件：TLS 监听、redirector 对端、HTTP 代理、admin/metrics、gRPC 快照 watch 客户端
+  aegress-proxy/        gateway 可执行文件：TLS 监听、redirector 对端、HTTP 代理、admin/metrics、gRPC 快照 watch 客户端与块缓存
   aegress-redirector/   sidecar 可执行文件（Linux）：127.0.0.1:15001、SO_ORIGINAL_DST、SO_MARK、TLS 客户端
   aegress-init/         init helper（Linux）：CA bundle 合并、iptables/ip6tables、等待 redirector
 ```
@@ -275,7 +275,8 @@ LLM 请求是主要放行流量，设计上作为白名单目标走最短、无 
 | 上游连接池 | 全局 16,384 空闲连接/条目；每池 64 idle | LRU 关闭空闲连接；新建连接受全局信号量限制 |
 | 审计/日志 | 异步有界 channel（如 32k 条）；满时丢弃 debug/info，审计事件采样并计数 `audit_dropped_total`；永不阻塞请求路径 | 丢弃+指标，不阻塞数据面 |
 | 指标 label 基数 | 仅枚举/配置内的 rule、policy、provider、action、reason；**禁用 host/identity/path/token 作为 label** | 高基数信息只进审计日志/采样追踪 |
-| 快照大小 | 默认 ≤ 16 MiB（可配）；策略数 ≤ 20,000、规则数 ≤ 200,000（按部署调整） | 超限 NACK，保持旧快照并上报；编译期阻止超大快照 |
+| 快照块/Manifest（增量推送） | 单块解压后 ≤ 8 MiB；Manifest 总未压缩 ≤ 16 MiB（可配）；策略 ≤ 20,000、规则 ≤ 200,000；gRPC 消息 ≤ 32 MiB；zstd 解压并发有界 | 超限 NACK `size_exceeded`/编译期拒绝；块按 digest 去重，只接收缺失块 |
+| Gateway 块缓存与 staging | 块缓存 ≤ 32 MiB（当前 manifest 引用的块常驻不淘汰）；staging ≤ 16 MiB；`known_block_digests` 报告上限 512 | 超限拒绝新块并 NACK；manifest 提交后清空未引用 staging；旧块无引用后释放并 `zeroize` |
 | gRPC 流缓冲 | tonic 默认 + 显式 `max_decoding_message_size` 32 MiB；channel 有界 | 超限错误/断开；重连指数退避（上限 30s + jitter） |
 | 性能剖析端点（可选） | 默认关闭；独立端口 `15091`（仅集群内）；同一时刻仅 1 个 CPU profile、最长 60s、采样率 ≤100Hz、冲突返回 429；堆剖面上限 64 MiB 临时空间（emptyDir sizeLimit）且单并发 | 超限/冲突显式拒绝；剖析结果不落长期磁盘；不阻塞请求热路径 |
 | 持续剖析推送（可选 Pyroscope） | 默认关闭；采样窗口 10–60s（默认 60s）；上传队列深度 1、超时 5s、失败丢弃并计数；标签仅低基数（service/component/build） | 剖析后端不可用不影响数据面；预计开销 < 2%（基准验证） |
@@ -319,6 +320,7 @@ Higress 等网关通过 Proxy-Wasm（或类似 WASM 插件）在数据面进程�
 - `aegress_credential_resolutions_total{provider,result="hit|cache_miss|refreshed|error|timeout|circuit_open"}`、`aegress_credential_cache_entries{provider}`
 - `aegress_sender_constraint_total{provider,mode="dpop|mtls",result="ok|proof_error|nonce_retry|token_type_mismatch|tls_error|key_error"}`（可选能力启用后才有样本）
 - `aegress_snapshot_info{version}`、`aegress_snapshot_apply_total{result="ack|nack"}`、`aegress_snapshot_age_seconds`、`aegress_policy_stale`、`aegress_snapshot_stream_connected`
+- **快照增量推送指标**：`aegress_snapshot_blocks_received_total{kind}`、`aegress_snapshot_blocks_reused_total{kind}`（`known_block_digests` 命中）、`aegress_snapshot_block_bytes_received_total{kind}`、`aegress_snapshot_block_cache_bytes{kind}`、`aegress_snapshot_staging_bytes`、`aegress_snapshot_nack_total{reason}`、`aegress_snapshot_missing_block_retries_total`
 - **分阶段耗时（瓶颈定位核心指标）**：`aegress_stage_duration_seconds{stage,result}` histogram（stage 仅低基数枚举：`proxy_parse`、`identity_verify`、`tls_preflight`、`tls_mitm_accept`、`http_parse`、`policy_eval`、`credential_resolve`、`upstream_connect`、`upstream_tls`、`upstream_ttfb`、`response_stream`；不含 host/identity label）
 - **运行时分片指标**（`tokio-metrics` 周期采样，10s 一次，低开销）：`aegress_runtime_busy_ratio{worker}`（worker 数固定有限）、`aegress_runtime_global_queue_depth`、`aegress_runtime_tasks_active`、`aegress_runtime_blocking_queue_depth`、`aegress_runtime_poll_duration_seconds`
 - **资源指标**：`aegress_process_rss_bytes`、`aegress_process_fd_open`、`aegress_allocator_allocated_bytes`、`aegress_allocator_resident_bytes`、`aegress_cpu_seconds_total`（jemalloc stats 可选开启）
@@ -417,16 +419,23 @@ Higress 等网关通过 Proxy-Wasm（或类似 WASM 插件）在数据面进程�
 - soak 测试收集 `/metrics` 与周期性 CPU/heap profile 样本，作为长期稳定性证据；
 - 发布说明中披露 profiling feature 默认状态与 overhead 测量值（目标：CPU 采样开启时单核开销 < 5%、持续 Pyroscope 推送 < 2%，均以基准实测为准）。
 
-## 11. 快照应用与一致更新
+## 11. 快照应用、块缓存与一致更新
 
-- 快照由控制面经 **mTLS gRPC 双向流 watch** 推送（数据面订阅、控制面在变化时推送，见设计 04）：`Snapshot { version, policy_bundle, credential_bundle, gateway_tls, jwks, valid_until, digest }`。数据面不直接 watch Kubernetes API；重连时发送 `last_applied_version`。
-- Gateway 收到后：在阻塞线程池反序列化/校验（大小限制、`digest` 校验、版本单调性、`valid_until` 未过期、必要字段完整性）→ 构造新的 `Runtime { policy_index, credential_configs, tls_material, jwks }` → `ArcSwap::store(Arc::new(runtime))` 原子切换 → 发送 ACK（version）。
-- **校验失败（NACK）**：保持旧运行时，向控制面回报错误（版本 + 原因），递增 `snapshot_apply_total{result="nack"}`；连续 NACK/控制面长时间无新快照时进入 stale 流程。
-- **续租**：控制面在版本未变时只推送轻量 `LeaseRenewal { version, valid_until }`（经同一双向流）；gateway 校验 version 与当前运行时一致后更新过期时间并 ACK，版本不一致时忽略并请求快照。断流期间保持当前 `valid_until`，重连后退避等待新快照/续租。
-- **一致性**：每次请求在开始时 `load()` 一次当前 `Runtime` 并贯穿该请求（PDP 与 CDP 使用同一版本，避免策略与凭证配置混用不同版本）。
-- **stale 策略**：快照带 `valid_until`（默认 = 接收时间 + 5 分钟，控制面每 1–2 分钟续租）。超过后：`/readyz` 返回 503；新连接/新请求按 `stale_snapshot_policy`（默认 `deny`，返回 503 `policy_stale`）处理；已有连接不再接受新请求。`allow` 仅作为显式、不推荐的兼容选项并在指标中持续告警。
-- **中间 CA / 服务证书轮换**：新证书随快照到达后，新 TLS 握手使用新证书；旧证书在有效期内继续被客户端信任（root 未变）。服务证书在快照中带 `not_after`，gateway 在过期前 1/3 生命周期经同一流发起续签请求。
-- **快照中凭证配置更新**：provider/credential 配置变更时版本号变化，CDP 替换配置并清空受影响的缓存条目（按 provider 名做 generation 失效）；已删除的 provider 其缓存条目立刻不可达。启用 `senderConstraint` 的 provider 在密钥/证书/约束模式变化时同样清空该 provider 缓存。
+- 快照由控制面经 **mTLS gRPC 双向流 watch** 增量推送（见设计 04 §6）：控制面发送 `SnapshotBlock`（仅 gateway 缺失的内容寻址块，按需 zstd 压缩）与 `SnapshotManifest`（`version`、`valid_until`、`manifest_digest`、`blocks[]`、总量）；数据面不直接 watch Kubernetes API。重连时 Hello 携带 `last_applied_version` 与 `known_block_digests`（最多 512 个）。
+- **块接收与 staging**：`SnapshotBlock` 在阻塞池解压（zstd，按 `uncompressed_size` 限额以防解压炸弹、并发受限），校验长度与 `digest = SHA-256(uncompressed_bytes)`、kind 合法；已存在于块缓存或 staging 的同 digest 块直接丢弃（幂等）。未知块进入 staging（与缓存合计 ≤ 32 MiB）；未被已提交 manifest 引用且超过 30s 或超限的 staging 块按 LRU 丢弃；块只存内存、不落盘。
+- **Manifest 校验与原子应用**：收到 `SnapshotManifest` 后：
+  1. 校验 schema、`manifest_digest`（对按 digest 排序的 BlockRef 列表 + version + schema 计算）、总未压缩大小 ≤ 16 MiB、单块 ≤ 8 MiB；
+  2. 确认所有 `BlockRef` 的块都在块缓存或 staging 中；缺失则 NACK `missing_block` 并附 `missing_digests`（保持旧运行时）；
+  3. 校验版本：`version > current`，或 `version == current` 且 `manifest_digest` 与当前相同（此时只更新 `valid_until` 并 ACK，不重建运行时）；低于当前版本 NACK `version_regression`；同版本不同 `manifest_digest` NACK `invalid_bundle`；
+  4. 在阻塞线程池按块类型反序列化并构造新的 `Runtime { policy_index, credential_configs, tls_material, jwks, manifest_version, manifest_digest }`，所有块以 `Arc` 引用；
+  5. 构造成功后 `ArcSwap::store(Arc::new(runtime))` 原子切换；新 manifest 引用的 staging 块转入块缓存并 pin 为“当前引用”；未被引用的块立即移除（在途请求通过 `Arc<Runtime>` 继续持有旧块直至完成，最后一个引用释放时 `zeroize` 敏感块缓冲）；`valid_until = manifest.valid_until`；发送 `SnapshotAck{version, manifest_digest}`。
+- 任何校验/反序列化/构建失败 → NACK（附 reason；缺块附 `missing_digests`），保持旧运行时并递增 `aegress_snapshot_nack_total{reason}`；控制面对 `missing_block` 补发同版本缺失块一次（不递增 version）。连续 NACK 或断流进入 stale 流程。
+- **续租**：控制面在版本未变时只发送 `LeaseRenewal{version, valid_until}`；gateway 仅当 version 等于当前运行时更新 `valid_until` 并 ACK（复用 `SnapshotAck`）；版本不一致则忽略并等待 manifest。
+- **一致性**：每次请求在开始时 `load()` 一次当前 `Runtime` 并贯穿该请求（PDP 与 CDP 使用同一版本、同一块集合，避免策略与凭证配置混用不同版本）。
+- **stale 策略**：`valid_until`（默认 = 接收时间 + 5 分钟，控制面每 1–2 分钟续租）。超过后：`/readyz` 返回 503；新连接/新请求按 `stale_snapshot_policy`（默认 `deny`，返回 503 `policy_stale`）处理；已有连接不再接受新请求。`allow` 仅作为显式、不推荐的兼容选项并在指标中持续告警。
+- **中间 CA / 服务证书轮换**：新证书随 `GATEWAY_TLS` 块 + 新 manifest 到达（或先经同一流的 `EnrollmentMaterial` 热替换 TLS 配置后在下一次 manifest 生效）；新 TLS 握手使用新证书；旧证书在有效期内继续被客户端信任（root 未变）。服务证书带 `not_after`，gateway 在过期前 1/3 生命周期经同一流发 `RenewalRequest`。
+- **凭证配置更新**：provider/credential 变化使对应 `CREDENTIAL` 块 digest 变化；refresh token 旋转通常只新增/替换一个很小的 `CREDENTIAL_TOKEN` 块；已删除 provider 的块不再出现在新 manifest，切换后不可达并在无引用后释放；启用 `senderConstraint` 的 provider 在密钥/证书/约束模式变化时按 provider generation 清空旧 token cache 条目。
+- **增量推送收益场景**：策略变更只重发受影响 namespace 的 `POLICY` 块；单个 Secret 轮换只重发该 provider 的 `CREDENTIAL` 块；SSO access token 刷新只重发一个小 `CREDENTIAL_TOKEN` 块；单个 gateway 续签只重发其 `GATEWAY_TLS` 块；gateway 重连/leader 切换通过 `known_block_digests` 跳过已持有块。
 
 ## 12. 性能与稳定性验证计划（目标，待实现后基准验证）
 
@@ -441,6 +450,7 @@ Higress 等网关通过 Proxy-Wasm（或类似 WASM 插件）在数据面进程�
 | 长稳 | 24h soak（持续流量 + 策略/凭证/证书轮换 + 身份与 host 扰动 + IdP 故障注入）：RSS 增长 ≤ 5%，无 fd/任务泄漏，无 panic，错误率符合预期 |
 | 发送方约束（可选能力） | DPoP proof 生成（ES256）p99 ≤ 0.2 ms/请求；mTLS 连接复用命中时无额外握手；证明失败/不匹配场景 100% fail-closed；nonce 重试 ≤ 1 次 |
 | LLM / SSE 快速透传 | 不随 body 大小增长内存（10 MiB 流式请求/响应 RSS 增量与 1 KiB 请求处于同一量级）；SSE 每块响应即时转发；无 JSON 解析的 LLM 路径 CPU 开销 ≤ 5% 单核@10k rps（基准确定） |
-| 故障韧性 | 控制面断开 ≤ 宽限期：继续服务；超过宽限期：503 且 `/readyz` 失败；恢复后自动重连并在一个 RTT 内应用最新快照；IdP 故障时仅受影响凭证请求 503，其余策略正常 |
+| 故障韧性 | 控制面断开 ≤ 宽限期：继续服务；超过宽限期：503 且 `/readyz` 失败；恢复后自动重连并只补缺失块 + 最新 manifest 后应用；IdP 故障时仅受影响凭证请求 503，其余策略正常 |
+| 增量快照与推送体积 | 单 namespace 策略变更仅重发该 `POLICY` 块 + manifest；单个 Secret 轮换仅重发对应 `CREDENTIAL` 块；SSO token 刷新仅重发小 `CREDENTIAL_TOKEN` 块；gateway 重连/leader 切换通过 `known_block_digests` 跳过已持有块；zstd 压缩比与压缩 CPU 开销在基准中测量；块缓存/staging 达上限时 RSS 有界 |
 
-测试计划：单元测试 + property test（解析器、规范化、匹配器）+ fuzz（PROXY v2/TLV、ClientHello、path、JWT 映射、MCP JSON）+ 本地集成测试（真实 rustls TLS 上游、假 IdP、假控制面流）+ 混沌（断流/慢流/NACK/超时）+ 24h soak（nightly/手动）+ 基准（Criterion）。跨平台：核心 crate 在 Windows/macOS 可测，Linux 专属 crate（redirector/init）在 Linux CI 实测（kind + Cilium e2e）。
+测试计划：单元测试 + property test（解析器、规范化、匹配器、块 digest/确定性编码）+ fuzz（PROXY v2/TLV、ClientHello、path、JWT 映射、MCP JSON、zstd 压缩块与畸形 Manifest）+ 本地集成测试（真实 rustls TLS 上游、假 IdP、假控制面流：块增量推送/缺块 NACK 补发/重连跳过已知块/zstd 解压上限/缓存逐出）+ 混沌（断流/慢流/NACK/超时/leader 切换后块重建）+ 24h soak（nightly/手动）+ 基准（Criterion，含压缩与块复用）。跨平台：核心 crate 在 Windows/macOS 可测，Linux 专属 crate（redirector/init）在 Linux CI 实测（kind + Cilium e2e）。

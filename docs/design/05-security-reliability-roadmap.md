@@ -47,9 +47,9 @@ Aegress 不保护：容器运行时/内核逃逸（由节点安全、gVisor/Kata
 | T12 | 请求走私/头注入/路径穿越 | `Content-Length` 与 `Transfer-Encoding` 冲突、重复 Host、CRLF 注入、`/v1/../admin`、`%2e%2e`、`%2F` 绕过路径前缀、HTTP/2→HTTP/1.1 转换差异 | hyper 严格解析；拒绝非法 Host/重复 Host/控制字符；拒绝 `%2F`/`%5C`/反斜杠/NUL 与越根 `..`；路径段边界匹配；剥离 hop-by-hop 与内部头；HTTP/1.1 Upgrade 在 MITM 下 501；MCP batch 直接 403；不使用正则/通用表达式匹配 | 依赖 hyper/rustls 安全更新；CI 用 fuzz 与回归用例覆盖已知走私变体 |
 | T13 | MCP 工具策略绕过 | 用 JSON-RPC batch、超大 body、非 JSON content-type、嵌套对象 `params.name` 或别名绕过工具级 allow/deny | 存在 mcp 规则时：batch 直接 403；只接受单 JSON-RPC 2.0 对象；body 超限/非法 JSON 时带 mcp 条件的规则不命中（allow 不成立 → 默认拒绝）；`params.name` 仅取字符串；err on the side of deny | 工具发现列表过滤（`tools/list` 响应过滤）Phase 1.5；SSE/Streamable HTTP 的 MCP 语义仅按 HTTP 规则覆盖 |
 | T14 | 注入组件被篡改/供应链 | 恶意镜像、init 失败但 Pod 继续运行、redirector 权限过大 | 镜像 digest 固定 + 可选签名验证；webhook 为唯一注入源；init 任一步失败非零退出 → Pod 不启动；redirector 仅持自己的 SA token 卷与最小能力；Kubernetes Pod Security Standards（非 root/只读根/seccomp）；release 产出 SBOM | Kubernetes 集群管理员本身是信任根；节点被攻破不在范围内 |
-| T15 | DoS / 资源耗尽（高周转沙箱、扫描、慢速攻击） | 海量沙箱同时启动、慢 TLS 握手、超大 header/body、缓存爆炸、日志洪泛、gRPC 慢消费者 | 全链路有界（设计 03 §8）：连接/流/并发/缓冲/缓存/队列/日志速率上限；过载显式 503/429；控制面编译 debounce + 快照大小上限；gRPC 每 gateway 队列深度 1、慢消费者断开；`ArcSwap` 无锁切换 | 外部 DDoS 由 CNI/主机/网络层处理；Aegress 防护目标是进程内不 OOM、不雪崩 |
+| T15 | DoS / 资源耗尽（高周转沙箱、扫描、慢速攻击） | 海量沙箱同时启动、慢 TLS 握手、超大 header/body、缓存爆炸、日志洪泛、gRPC 慢消费者 | 全链路有界（设计 03 §8）：连接/流/并发/缓冲/缓存/队列/日志速率上限；过载显式 503/429；控制面编译 debounce + 单块 8 MiB / manifest 16 MiB / BlockStore 64 MiB 上限；gRPC 每 gateway 队列深度 1、慢消费者断开；`ArcSwap` 无锁切换 | 外部 DDoS 由 CNI/主机/网络层处理；Aegress 防护目标是进程内不 OOM、不雪崩 |
 | T16 | DNS 外带与 DNS 重绑定 | 通过 DNS 查询外带数据；DNS 返回变化让 gateway 连到不同 IP | Cilium 允许 DNS 仅到集群 DNS，可选 DNS proxy/toFQDNs 限制可解析域名；gateway 连接 `orig_dst` 不重解析；`resolveHost` 校验使用有界 TTL 缓存且只做判定 | 集群 DNS 日志/解析策略需独立配置；DNS 隧道外带不由 Aegress 内容检查解决 |
-| T17 | 控制面 gRPC 慢消费者/leader 过载 | 大量 gateway 重连、慢读取导致 leader 内存/CPU 压力 | 每流仅保留最新待发快照；writer 阻塞/超时即断流；消息上限 32 MiB；连接数上限；leader 容量目标与监控；未来按 gateway 分片 | 单 leader 推送容量需压测（设计 04 §11 待确认） |
+| T17 | 控制面 gRPC 慢消费者/leader 过载 | 大量 gateway 重连、慢读取导致 leader 内存/CPU 压力 | 每流仅保留最新待发的缺失块集合 + manifest；writer 阻塞/超时即断流；消息上限 32 MiB；连接数上限；BlockStore ≤64 MiB；leader 容量目标与监控；未来按 gateway 分片 | 单 leader 推送容量需压测（设计 04 §11 待确认） |
 | T18 | LLM 内容攻击/数据外带经允许 API | 用户数据经允许的 LLM API 外发、prompt injection 输出恶意指令、模型输出被沙箱执行 | **设计边界声明**：Aegress 不解析或审查 LLM 内容（不提供 prompt/response guardrail）；白名单限制的是**可访问的 host/path/method**，凭证注入防止沙箱持有真实凭证；内容治理由外部 guardrail / 沙箱 runtime 负责 | 明确写进文档避免误期望；审计只含元数据，无法回答“发了什么内容” |
 | T19 | Classic sidecar 模式的初始化窗口 | K8s <1.29 回退 classic 模式时，用户 init container 在 redirector 启动前运行 | 该阶段 Cilium CNP 已生效（只允许 DNS + gateway，且 gateway 尚无可经路径），用户 init 无法外连；`aegress-init` 追加在用户 init 之后；文档限制 classic 仅作兼容回退 | 若 CNP 未部署，classic 模式在 init 阶段存在暴露窗口；因此 classic 模式必须与 CNP 同时启用（文档与 Helm NOTES 强提示） |
 | T20 | 审计日志注入/伪造 | 恶意 host/path/method 含换行/控制字符，污染日志或注入伪造字段 | 结构化 JSON 编码转义；字段长度上限；不记录 query 值与 body；日志管道按不可信输入处理；指标不用用户输入做 label | 日志管道自身的完整性由运维 SIEM 保障 |
@@ -70,7 +70,7 @@ Aegress 不保护：容器运行时/内核逃逸（由节点安全、gVisor/Kata
 | 所需凭证换取失败/超时/熔断/凭证规则不匹配但 `requireCredentials=true` | 返回 503/502/403，**不转发上游**，不降级为无凭证 | CDP |
 | 启用发送方约束后 DPoP/mTLS 失败或未返回期望 token_type | 返回 502/503，不降级为 Bearer/无客户端证书 | CDP |
 | 上游 TLS 校验失败 | 502 `upstream_tls_error`，不跳过校验 | gateway |
-| gateway 未收到首个快照，或当前快照超过 `valid_until` | 拒绝新连接/新请求（503 `policy_stale`），`/readyz` 503；已有连接不再接受新请求 | gateway |
+| gateway 未收到首个可应用 manifest，或当前 manifest 超过 `valid_until` | 拒绝新连接/新请求（503 `policy_stale`），`/readyz` 503；已有连接不再接受新请求 | gateway |
 | 快照校验失败（digest/版本回退/schema） | NACK 并保持旧运行时；旧快照过期后同上进入 stale | gateway |
 | sidecar 无法连接 gateway / gateway 不可用 | 关闭或拒绝连接，**不回退直连** | redirector |
 | 控制面 leader 切换 / gRPC 断流 | `valid_until` 内继续服务；重连退避；超时后 stale fail-closed | gateway + controller |
@@ -92,7 +92,7 @@ Aegress 不保护：容器运行时/内核逃逸（由节点安全、gVisor/Kata
 - **数据面无状态、可横向扩展**：gateway 不持有控制面连接状态以外的持久状态；重启后重新 Enroll（bootstrap token 有效时）并重新拉取快照；HTTP/2 多路复用与 TLS 会话复用降低握手压力。
 - **高周转沙箱**：准入 + init + redirector 启动路径有界（无逐 Pod 控制面 RPC；policy 变更走快照广播）；叶证书缓存与 singleflight 防止指纹风暴；Pod 启动时间目标（待基准验证）：注入后 init + redirector 就绪 p99 ≤ 2s（不含调度与镜像拉取）。
 - **控制面 leader 单写者**：编译/版本号/CA/Refresh 均由 leader 执行；leader 切换在 Lease 超时（≤15s）内完成；webhook 全副本服务避免单点。
-- **快照分发**：完整不可变快照 + 版本单调 + 租约续期；慢消费者断开重连；`valid_until` 提供明确的故障窗口。
+- **快照分发**：内容寻址分块（block-level CAS）+ Manifest 提交 + zstd 压缩的增量推送；只发 gateway 缺失的脏块（策略按 namespace、凭证按 provider、SSO token 独立小块、TLS 按 gateway），未变化块跨版本/跨 gateway/跨 leader 重启复用；版本单调、`manifest_digest` 校验、租约续期；慢消费者断开重连；`valid_until` 提供明确故障窗口；controller `BlockStore`（≤64 MiB）与 gateway 块缓存/staging（≤32 MiB/16 MiB）均内存-only 有界。
 - **故障隔离**：IdP 故障只影响需要该 provider 的 allow 请求；单个 provider 熔断不影响其他 provider 与纯 allow 流量；Node/DaemonSet 故障按节点隔离，Service 模式由多副本分摊。
 - **资源上界**：设计 03 §8 的全部上限 + 控制面上限（快照 16 MiB、策略 20k、规则 200k、消息 32 MiB、每流队列深度 1、每 provider refresh worker 1、webhook body ≤ 3 MiB、informer 缓存按 CRD 数量自然受限）。
 - **LLM 快速路径**：流式透传不随 body 增长内存；SSE 长连接不阻塞其他连接；不因内容审查/缓存引入额外故障面。
@@ -142,6 +142,7 @@ Aegress 不保护：容器运行时/内核逃逸（由节点安全、gVisor/Kata
 - [ ] 基准：小请求 RPS/延迟、MITM 握手（缓存命中/未命中）、LLM 大流内存、DPoP proof 开销；结果存档。
 - [ ] 安全测试：金丝雀凭证不出现在日志/审计/指标/错误响应；`/readyz`/`/healthz` 不泄漏内部信息；未授权 mTLS 客户端被拒。
 - [ ] 剖析端口默认关闭且仅集群内可达；开启后单并发/限时/大小上限生效；剖析请求有审计；CPU profile 可被 `go tool pprof` 或 Pyroscope 正确解析；剖析数据不含凭证值；开启 CPU 采样与持续推送的开销经基准测量并记录（目标 CPU 采样 <5%、持续推送 <2%）。
+- [ ] 增量块推送：未变化块不重复发送（断言单次变更只发送脏块 + manifest）；每块解压后校验 SHA-256 digest 与声明大小；zstd 解压按 `uncompressed_size` 限额且并发有界；缺失块 NACK `missing_block` 触发同版本补发一次；重连 `known_block_digests` 跳过已持有块；块缓存/staging 达上限行为正确且不落盘；淘汰敏感块后 `zeroize`。
 
 ## 6. 路线图
 
@@ -155,8 +156,8 @@ Aegress 不保护：容器运行时/内核逃逸（由节点安全、gVisor/Kata
 **交付物**：
 
 1. **API 与部署**：`aegress.io/v1alpha1` CRD（EgressPolicy、CredentialProvider、CredentialSet、CredentialRuleSet、IdentityProvider、AegressGateway）、Helm Chart（controller、webhook、gateway DaemonSet/Deployment+Service、RBAC、Cilium CNP 模板与示例）、CRD 打印列与状态条件。
-2. **Go 控制面**：controller-runtime 控制器与校验、编译快照（含 digest/版本/valid_until）、CA 管理与 Enroll/Renew、mTLS gRPC `WatchSnapshots`（leader 专用 Service、ACK/NACK/心跳/LeaseRenewal/续签）、Refresh Lifecycle Manager 单写者、metrics/events、admission webhook 注入（native sidecar 默认 + classic 回退）。
-3. **Rust 数据面**：gateway（TLS 服务端认证隧道、PROXY v2 + TLV 0xE0、JWT 本地验签、TLS 预检与 MITM/passthrough、HTTP/1.1 + HTTP/2、SSE/LLM 快速透传、PDP deny-overrides + MCP 匹配、CDP staticSecret / oauth2ClientCredentials / oauth2TokenExchange / jwtBearer / oauth2RefreshToken(消费快照) / workloadAuthorizationGrant(实验)、注入 overwrite/placeholder、目标绑定校验、动态叶证书缓存、有界缓存/队列/连接、admin/metrics/audit、gRPC 快照客户端）；redirector sidecar；init helper。
+2. **Go 控制面**：controller-runtime 控制器与校验、内容寻址分块编译（按 namespace/provider/JWKS/gateway TLS 分块、脏块检测、确定性序列化、zstd 压缩）与 `BlockStore`、Manifest/块级增量 gRPC watch 推送（leader 专用 Service、ACK/NACK/缺块补发/心跳/LeaseRenewal/续签）、CA 管理与 Enroll/Renew、Refresh Lifecycle Manager 单写者、metrics/events、admission webhook 注入（native sidecar 默认 + classic 回退）。
+3. **Rust 数据面**：gateway（TLS 服务端认证隧道、PROXY v2 + TLV 0xE0、JWT 本地验签、TLS 预检与 MITM/passthrough、HTTP/1.1 + HTTP/2、SSE/LLM 快速透传、PDP deny-overrides + MCP 匹配、CDP staticSecret / oauth2ClientCredentials / oauth2TokenExchange / jwtBearer / oauth2RefreshToken(消费快照) / workloadAuthorizationGrant(实验)、注入 overwrite/placeholder、目标绑定校验、动态叶证书缓存、有界缓存/队列/连接、块级快照客户端（块缓存/staging/zstd 解压/digest 校验/Manifest 原子应用）、admin/metrics/audit）；redirector sidecar；init helper。
 4. **测试、可观测性与文档**：单元/property/fuzz、假 IdP/假上游集成、kind + Cilium e2e、混沌与 24h soak 脚本、基准；v1 即内建分阶段耗时指标、runtime/资源指标、慢请求日志、trace span 命名与可选剖析端点（gateway `:15091` CPU profile + jemalloc stats，controller `:6060` pprof/runtime，默认关闭）；接入指南（Python/Node/Go/curl/Java CA 配置、沙箱 runtime 接入示例）、运维 runbook、性能瓶颈分析 playbook、示例策略与凭证。
 
 **退出条件（Definition of Done）**：
@@ -199,6 +200,7 @@ Aegress 不保护：容器运行时/内核逃逸（由节点安全、gVisor/Kata
 | 性能基准 | 小请求吞吐/延迟、TLS 握手/叶证书签发、LLM 大流内存、SSE 转发延迟、DPoP 开销、控制面推送 1000 gateway | Criterion / Go bench / 压测脚本 |
 | 安全测试 | 金丝雀凭证泄漏扫描、未授权 mTLS、路径穿越/走私/MCP batch 回归、镜像/配置扫描 | CI + 手动审计 |
 | 剖析与瓶颈分析 | 剖析端点（gateway `:15091`、controller `:6060`）默认关闭与访问控制；CPU/heap profile 可解析为火焰图；分阶段耗时与 runtime 指标完整；Pyroscope 推送（可选）失败不影响数据面；剖析开销测量 | CI/集成 + 基准 + 手动验证 |
+| 增量快照与推送体积 | 脏块检测（单资源变更只重发对应块）；确定性序列化 digest 复用；zstd 压缩/解压限额；缺块 NACK 补发；重连/leader 切换 `known_block_digests` 复用；块缓存/staging 有界与逐出；策略/凭证/证书轮换场景端到端验证 | 单元/property/fuzz + 假控制面集成 + kind e2e |
 
 ### 7.2 验收指标（初始目标，待实现后基准验证）
 
@@ -206,7 +208,7 @@ Aegress 不保护：容器运行时/内核逃逸（由节点安全、gVisor/Kata
 | --- | --- |
 | 功能 | Phase 1 范围全部通过 e2e；deny 优先/默认拒绝/目标绑定/凭证绑定无绕过用例 |
 | 安全 | 金丝雀凭证 0 泄漏；数据面无 K8s API 权限；未授权/吊销 gateway 证书 100% 拒绝；fail-closed 契约每条有测试 |
-| 可用性 | 控制面 leader 切换窗口内已有 gateway 在 `valid_until` 内不中断；超时后按设计 503；恢复后自动重连并应用最新快照 |
+| 可用性 | 控制面 leader 切换窗口内已有 gateway 在 `valid_until` 内不中断；超时后按设计 503；恢复后自动重连并只补缺失块 + 最新 manifest 后恢复 |
 | 稳定性 | 24h soak：RSS 增长 ≤ 5%，无 fd/任务泄漏，无 panic；fuzz 无 panic |
 | 性能 | 单副本 ≥ 10k req/s（keep-alive、缓存命中）；代理自身 p99 开销 ≤ 2ms（同节点）；叶证书签发未命中 p99 ≤ 1ms；DPoP proof p99 ≤ 0.2ms；LLM 大 body 内存不随 body 增长；剖析开销（CPU 采样 <5%、持续推送 <2%）在基准中测量 |
 | 兼容性 | K8s ≥1.29（native sidecar）+ classic 回退；amd64/arm64；Cilium 目标版本矩阵通过（版本基线待确认） |
@@ -228,6 +230,8 @@ Aegress 不保护：容器运行时/内核逃逸（由节点安全、gVisor/Kata
 | Aegress 不检查 LLM 内容被误当安全防线 | 审计/合规期望偏差 | 文档、README、审计字段明确只记录元数据；告知需外置 guardrail | Phase 0/1 |
 | 控制面单 leader 推送容量不足 | 大规模 gateway 重连风暴 | 指标/压测；Phase 1.5 分片或转发/共享存储 | Phase 1.5 |
 | K8s <1.29 使用 classic 模式 | init 阶段依赖 CNP 护栏 | native 为默认；classic 强制 CNP 与文档警示；e2e 覆盖 | Phase 1 |
+| 增量分块/压缩引入的复杂性与缓存内存 | 块缓存/staging 占用、解压 CPU、压缩炸弹、块拼装 bug | 严格上限（单块 8 MiB、manifest 16 MiB、缓存 32 MiB、BlockStore 64 MiB）、digest 校验、zstd 声明大小限额、并发受限、fuzz 畸形块/manifest、基准测量压缩开销、块只存内存 | Phase 1 |
+| 大 namespace 单 POLICY 块过大 | 单块接近 8 MiB，策略变更推送体积偏大 | 监控 `snapshot_manifest_bytes`/块大小；Phase 1.5 支持按 namespace 内策略哈希/分片拆分；早期在编译期拒绝超限并给出 event | Phase 1/1.5 |
 
 ## 9. 待确认问题汇总
 
@@ -275,7 +279,7 @@ Aegress 不保护：容器运行时/内核逃逸（由节点安全、gVisor/Kata
 | Q26 | Cilium 最低版本与 CNP 管理方式：Helm 渲染模板还是控制器自动管理（`cilium.managePolicies`）？ | 版本基线以 e2e 确定（建议 ≥1.15 验证）；v1 提供 Helm 模板，自动管理作为可选 |
 | Q27 | K8s 基线：native sidecar 要求 ≥1.29，classic 仅作回退是否可接受？ | 接受；classic 需 CNP 强制启用并在文档标注 |
 | Q28 | Webhook `reinvocationPolicy`：`Never` 还是 `IfNeeded`？ | `Never`（幂等由注入标记保证）；如集群有其他 mutating webhook 冲突再改 `IfNeeded` |
-| Q29 | 控制面容量目标：单 leader 支持 1000 gateway、16 MiB 快照、2 分钟续租是否满足首期？ | 作为首期压测目标；超出时 Phase 1.5 分片 |
+| Q29 | 控制面容量目标：单 leader 支持 1000 gateway、16 MiB manifest（块级增量）、2 分钟续租是否满足首期？ | 作为首期压测目标；超出时 Phase 1.5 分片 |
 
 ### 9.4 验证与发布
 
@@ -286,3 +290,4 @@ Aegress 不保护：容器运行时/内核逃逸（由节点安全、gVisor/Kata
 | Q32 | 发布物形态：仅 Helm + 镜像，还是同时提供 `aegressctl` 二进制与 CRD 安装 bundle？ | Helm Chart + 多架构镜像 + `aegressctl`（Linux/macOS/Windows 静态构建） |
 | Q33 | 性能剖析栈：仅语言原生 pprof / Pyroscope，还是同时要求接入集群级 Alloy/eBPF 持续剖析？默认是否开启持续推送？ | v1 默认关闭，提供 pprof 端点和分阶段指标；Phase 1.5 提供 Pyroscope 兼容推送（可选开启），兼容 Alloy 抓取；不内置 eBPF agent |
 | Q34 | 二进制符号策略：发布镜像保留符号（体积更大）还是单独发布 debuginfo/符号包用于线上火焰图？ | 发布剥离符号镜像 + 独立 debuginfo 工件（含 frame pointer 构建），按需拉取用于符号化 |
+| Q35 | 增量快照的块粒度与默认值是否接受？是否需要把大 namespace 的 `POLICY` 块再按策略分片？zstd 默认开启是否可接受？ | 默认按 namespace/provider/JWKS/gateway TLS 分块；zstd level 3 默认开启；大 namespace 分片放 Phase 1.5；块只存内存；具体默认值见设计 04 §11 |

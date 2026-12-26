@@ -4,7 +4,7 @@
 
 | ADR | 标题 | 状态 | 决策摘要 |
 | --- | --- | --- | --- |
-| [0001](0001-go-control-plane-rust-data-plane.md) | Go 控制面 + Rust 数据面，经 mTLS gRPC watch 推送快照 | Proposed | Go 负责 K8s API/CRD/Webhook/CA/编译/Refresh 单写者；Rust 负责 gateway/redirector/init；数据面不访问 K8s API，订阅 mTLS gRPC 双向流 `WatchSnapshots` 接收版本化不可变快照（ACK/NACK、心跳、`valid_until` 过期 fail-closed） |
+| [0001](0001-go-control-plane-rust-data-plane.md) | Go 控制面 + Rust 数据面，经 mTLS gRPC watch 推送块级增量快照 | Proposed | Go 负责 K8s API/CRD/Webhook/CA/编译/Refresh 单写者；Rust 负责 gateway/redirector/init；数据面不访问 K8s API，订阅 mTLS gRPC 双向流 `WatchSnapshots`：内容寻址分块（POLICY/CREDENTIAL/CREDENTIAL_TOKEN/IDENTITY_JWKS/GATEWAY_TLS）+ zstd 压缩 + `SnapshotManifest` 提交，只发缺失脏块（ACK/NACK、缺块补发、心跳、`valid_until` 过期 fail-closed） |
 | [0002](0002-no-wasm-native-policy-engine.md) | 数据面不引入 in-process WASM / 动态脚本，采用原生类型化策略引擎 | Proposed | 无 WASM/Lua/JS/CEL/正则热路径；策略为封闭强类型匹配器；新协议以原生 Rust 模块发版；外部扩展仅考虑进程外 gRPC（Phase 2）；LLM 流量只做白名单流式快速透传 |
 | [0003](0003-identity-and-credential-brokerage.md) | 身份与凭证经纪（PDP/CDP 分离、Model A 与可选发送方约束） | Proposed | 默认 K8s projected SA token JWT + 本地 JWKS 验签（兼容 SPIFFE/OIDC）；CB4A Model A；PDP 不含凭证类型；Provider→Set→RuleSet→Allow 引用；Refresh token 由控制面 leader 单写者刷新；`senderConstraint: none\|dpop\|mtls` 默认关闭、启用 fail-closed、证明密钥/证书仅在 CDP 内存 |
 | [0004](0004-cilium-l4-aegress-l7.md) | Cilium 负责 L3/L4 护栏，Aegress 负责 L7 与凭证经纪 | Proposed | 托管 Pod CNP 仅允许 DNS + gateway 15080；metadata deny；不对托管 Pod 叠加 Cilium L7；`CiliumEgressGatewayPolicy` 选择 gateway Pod 做稳定出口 IP；Service 模式为默认，Node (DaemonSet hostPort) 模式待 kind+Cilium 实测后启用 |
