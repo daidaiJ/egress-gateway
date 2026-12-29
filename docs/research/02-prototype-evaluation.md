@@ -5,20 +5,19 @@
 
 ## 1. 结论
 
-1. **总方向正确**：把出口策略与凭证经纪做成独立网关（Deployment + Service 或 DaemonSet），不与沙箱共享进程，符合现有设计。**针对高密度沙箱，推荐 DaemonSet（node-local）作为默认形态**（理由见 §5.1）。
+1. **总方向正确**：把出口策略与凭证经纪做成独立网关（Deployment + Service 或 DaemonSet），不与沙箱共享进程，符合现有设计。**范围限定为 HTTP 层（HTTP/HTTPS、WebSocket、gRPC）**；**针对高密度沙箱，推荐 DaemonSet（node-local）作为默认形态**，入口优先显式 HTTP 代理（`HTTP_PROXY`/`HTTPS_PROXY`）；节点级 iptables 透明转发不是默认、v1 不做（理由见 §5.1）。
 2. **`方案.md` 的转发细节有两处事实错误**，按它选型会在落地时踩坑：
    - **“DaemonSet 可直接用 iptables REDIRECT 把 Pod 流量交给 hostPort/hostNetwork 网关，保留 `SO_ORIGINAL_DST`”不成立**。`SO_ORIGINAL_DST` 只在执行 REDIRECT/DNAT 的同一 network namespace 内有效；Pod netns 里的 REDIRECT 只能送到 Pod 内监听地址，送到节点的 hostPort 连接已丢失原始目的。跨 netns 时必须在 **Pod 内 redirector** 读取原始目的，再交给网关。这个“交给网关”的链路可以是自定义隧道，也可以改成显式 CONNECT/SOCKS5 或同 netns sidecar；自定义隧道是可选适配器，不是性能组件。
    - **“Deployment+Service 经 SNAT 丢失真实源 Pod IP，无法鉴权”不成立**。身份由 redirector 通过 PROXY v2 TLV `0xE0` 携带的短 TTL JWT 证明，网关本地验签后映射为 namespace + ServiceAccount，不依赖源 IP；本次原型直接验证了该链路（无任何 Pod IP 绑定逻辑）。SNAT 不影响鉴权。
-3. **隧道不是性能组件，应降级为可选的前端适配器**：自定义隧道（外层 TLS + PROXY v2 + 原始字节流）唯一的用途是承载跨 netns 的“原始目的 + 身份”元数据。它比直接显式 CONNECT 多一层封装和一次 TLS 握手，不会提升吞吐或延迟；若入口改为显式代理（HTTP CONNECT / SOCKS5，`Proxy-Authorization` 带 JWT）或同 netns sidecar，则不需要隧道。原型里的隧道用于验证跨 netns 透明路径，不代表推荐形态。
+3. **隧道和 iptables 透明转发不是 HTTP-only 的必需组件**：自定义隧道（外层 TLS + PROXY v2 + 原始字节流）唯一的用途是承载跨 netns 的“原始目的 + 身份”元数据；HTTP 层控制用**显式 HTTP 代理（CONNECT）**即可，不需要 iptables、redirector、PROXY v2 或 hostPort 隧道端口。只有目标客户端完全不认代理变量且必须强制透明拦截时，才考虑 Pod 内透明 sidecar；节点级 iptables + redirector 不进入 v1。原型里的隧道/重定向仅用于证明透明路径可行，不代表推荐形态。
 
 4. **优先采用开源底座，自研范围收窄到策略与凭证经纪**：
-   - **Envoy 作为首选数据面底座**：已验证 `proxy_protocol` listener filter 能解析 PROXY v2 + TLV `0xE0` 并写入动态元数据；`ext_proc`/`ext_authz` 可外接策略与凭证适配器，SDS 可下发证书，TLS/HTTP2/连接池/可观测性成熟。自建部分收缩为 ext_proc 适配器（PDP/CDP）、证书服务或预签发证书、极薄 redirector。显式 CONNECT 与同 netns 透明模式可直接使用 Envoy；跨 netns 透明模式若保留自定义隧道，才需要额外终结层（本次实测 Envoy 无法直接解析 TLS 内层 PROXY v2，说明该适配器应独立实现）。
-   - **agentgateway（Rust 数据面）**：在显式代理、JWT 鉴权、OAuth2 token exchange、MCP 工具授权、backend authentication 上有参考或备选价值；需要验证 forward proxy 与 MITM 能力，并核对许可证与版本稳定性。
-   - **Squid `ssl_bump` / mitmproxy**：只用于快速透明 POC。Squid 的 `sslcrtd` 动态叶证书 + external ACL/ICAP 可做外部决策与头改写；mitmproxy transparent + addon 与 OpenSandbox egress sidecar 类似，适合脚本级验证，不适合作为高密度长期数据面。
-   - **不要把 Envoy 的 `original_dst` 用于跨 Pod netns**：它同样只在执行重定向的 netns 内有效。
-   - **策略/凭证不要用 WASM/CEL 塞进代理进程**（与 ADR-0002“无进程内动态代码、凭证不进插件”冲突）；外部 `ext_proc` 适配器是更清晰的边界。
+   - **agentgateway（Apache-2.0，Rust）作为 HTTP-only 显式代理首选**：官方文档支持 HTTP CONNECT 出站代理、`tunnelProtocol: connect`、TLS 终止与 `tls.mode: dynamicCa`（按请求 hostname 动态签发叶证书）、`backendTLS` 重发 TLS、HTTP/2/gRPC、WebSocket 升级、external authorization（Envoy ext_authz gRPC 兼容 + HTTP）、backendAuth/token exchange/credential 注入。仍须 POC 验证 CONNECT 后 MITM + 凭证注入的完整链路与许可证/版本稳定性。
+   - **Envoy 作为对照/备选**：已验证 `proxy_protocol` + TLV `0xE0`、`ext_proc`/`ext_authz`、SDS；forward-proxy CONNECT + 动态 MITM 证书不如 agentgateway 现成，适合作为同条件基准或透明监听备选。
+   - **Squid `ssl_bump` / mitmproxy**：只用于快速透明/异常 TLS POC 对照；Squid `sslcrtd` 动态叶证书 + ICAP 可行但扩展性有限，mitmproxy 与 OpenSandbox egress sidecar 类似，仅脚本级。
+   - **策略/凭证不要用 WASM/CEL 塞进代理进程**（与 ADR-0002“无进程内动态代码、凭证不进插件”冲突）；外部 extAuthz/策略适配器是更清晰的边界。
 5. **自研最小原型可行**：用 Go 写的 mini-gateway（约 700 行核心代码）在隔离容器内完成 12 类场景、14 个断言，**全部通过**；包含重定向、`SO_ORIGINAL_DST`、`SO_MARK` 防回环、TLS 隧道、PROXY v2 + TLV `0xE0` ES256 JWT 本地验签、SNI 预检、MITM 动态叶证书、HTTP/1.1 + HTTP/2、deny-overrides 策略、凭证 overwrite/placeholder 注入、Host/SNI 目标绑定、路径穿越拒绝、metadata IP 阻断、SSE 流式转发、审计事件。
-6. **落地建议**：**高密度场景默认双 DaemonSet（node-local）**；数据面优先用 **Envoy 作为代理底座 + 进程外 ext_proc 策略/凭证适配器 + 薄 redirector**，入口优先显式 CONNECT/SOCKS5 与同 netns sidecar；**跨 netns 透明隧道作为可选适配器**，不作为性能路径。Go 控制面不变。若后续确认 Envoy 在动态 MITM 证书或凭证注入细节上成本过高，再评估 Rust 数据面（agentgateway 或自研）。详见 §5。
+6. **落地建议**：**HTTP-only + 显式代理**。入口用 `HTTP_PROXY`/`HTTPS_PROXY`（HTTPS 走 CONNECT 后 MITM），**不需要 iptables / redirector / PROXY v2 / 自定义隧道**；数据面首选 **agentgateway（Apache-2.0）** 做 CONNECT + dynamicCa + backendTLS，策略与凭证注入通过外部 extAuthz/适配器或 agentgateway 策略实现；Envoy 作为对照与透明监听备选。高密度部署用 DaemonSet，HA 用多副本或双 DaemonSet/Service。Go 控制面不变；Rust 自研数据面降为备选。详见 §5。
 
 ## 2. 对 `方案.md` 的逐条核对
 
@@ -105,16 +104,18 @@
 
 ### 5.1 架构基座（建议）
 
+**HTTP-only 范围下的简化结论（最新）**：控制面只做 HTTP 层（HTTP/HTTPS、WebSocket、gRPC），默认入口是**显式 HTTP 代理（`HTTP_PROXY`/`HTTPS_PROXY`，HTTPS 走 CONNECT 隧道后做 TLS 终止）**，不需要 iptables、redirector、PROXY v2、自定义隧道或 hostPort 15080/15081。节点级 iptables 转发只在“客户端完全不认代理变量且必须强制透明拦截”时作为可选适配器，v1 不做。显式代理下 HTTPS/WS/gRPC 的覆盖方式：HTTPS = CONNECT 后 MITM 终止并按 Host/Path/Method 做 L7 策略与凭证注入后重新发起 TLS；WebSocket = HTTP Upgrade 或 CONNECT 后 HTTP/1.1；gRPC = HTTP/2（CONNECT 后 TLS/ALPN h2），需要 HTTP/2 端到端转发。身份可放在 `Proxy-Authorization` 的 JWT，不依赖源 IP。
+
 | 层 | 选择 | 理由 |
 | --- | --- | --- |
-| 接入与拦截 | **默认显式代理（HTTP CONNECT / SOCKS5）或同 netns native sidecar**；跨 netns 透明拦截用 **Pod 内 redirector + init iptables** 作为可选适配器 | `SO_ORIGINAL_DST` 只在同一 netns 有效；显式代理/同 netns 无需隧道；透明模式需 redirector 读取原始目的 |
-| 网关形态 | **双 DaemonSet（node-local，hostPort 15080/15081）为高密度默认**；Deployment + Service 作为无 hostPort 或 Cilium hostPort 不兼容时的备选 | 节点级复用叶证书缓存/上游连接池/快照；本机流量不出节点；故障域按节点隔离；hostPort 需在目标 Cilium 版本验证 CNP 可见性（设计 04 §9.5） |
-| 前端适配器 | **默认无自定义隧道**：显式 CONNECT/SOCKS5（身份在 `Proxy-Authorization`）或 Envoy 同 netns 监听；**仅在跨 netns 透明模式**使用“外层 TLS + PROXY v2 + TLV `0xE0` JWT”承载原始目的与身份 | 隧道只是跨 netns 的元数据适配器，不提升吞吐或延迟；原型已验证该适配器可行。DaemonSet 下 redirector 拨 `<nodeIP>:15080`，`src=Pod IP:ephemeral`、`dst=SO_ORIGINAL_DST` |
-| 数据面 | **Envoy 作为首选代理底座 + 进程外 ext_proc 适配器（PDP/CDP）**；Envoy 负责 TLS/HTTP2/连接池/流式转发/可观测性。备选：Rust 数据面（自研或 agentgateway） | Envoy 成熟且有边界验证；ext_proc 承接 deny-overrides 策略、JWT 验签、token exchange/refresh 与凭证注入，边界清晰且符合“凭证不进插件”。自研代理只覆盖 Envoy 无法提供的跨 netns 透明适配器（薄 redirector） |
+| 接入与拦截 | **显式 HTTP 代理（`HTTP_PROXY`/`HTTPS_PROXY`，CONNECT）为默认**；仅当目标客户端不认代理变量时，才使用 **Pod 内透明 sidecar**（iptables REDIRECT 到本 Pod 代理）。节点级 iptables + redirector 不作为默认 | HTTP 层控制只需要代理协议；显式入口免去 netns 原始目的、隧道、redirector；Pod 内 sidecar 是最薄兜底 |
+| 网关形态 | **DaemonSet（node-local，hostPort 代理端口）或 Deployment + Service**；高密度用 DaemonSet，HA 用多副本或双 DaemonSet | 节点级复用叶证书缓存/连接池/策略快照；显式代理可通过 Service/LB 直接分发，不再需要 hostPort 15080/15081 的隧道端口与 redirector failover |
+| 前端适配器 | **无自定义隧道**；默认由代理直接接收 HTTP 请求与 CONNECT 隧道；MITM 在 CONNECT 后按 SNI/Host 动态签发叶证书 | 隧道不提升性能；HTTP-only 下不需要 PROXY v2/TLV 承载原始目的；身份放 `Proxy-Authorization` 或代理连接元数据 |
+| 数据面 | **agentgateway（Apache-2.0，Rust 代理）为首选底座 + 外部 extAuthz/策略适配器**；备选：Envoy（静态/透明监听、ext_proc）；Go mini-gateway 作为协议对拍 oracle | agentgateway 已支持显式 CONNECT 出站代理、`dynamicCa` 动态签发叶证书、`backendTLS` 重发 TLS、HTTP/2、gRPC、WebSocket 升级、external authorization 与 credential/transformation 策略，贴合 HTTP-only 需求；Envoy 在 forward-proxy + CONNECT MITM 上需更多自拼；两者都需 POC 验证 |
 | 控制面 | Go（CRD、Webhook、CA、快照推送）；凭证刷新单写者 | 与现有 ADR/设计 04 一致，不变 |
-| 参考/对照 | Envoy（首选底座 + 边界测试）、agentgateway（显式代理/agent 出口/token exchange 语义参考）、Squid/mitmproxy（透明 POC 对照）、Go mini-gateway（协议对拍 oracle） | 不把自研数据面当默认；Go 原型保留为可执行规格与 CI 回归基线 |
+| 参考/对照 | agentgateway（首选底座/显式代理）、Envoy（对照/透明监听备选）、Squid/mitmproxy（透明 POC 对照）、Go mini-gateway（协议对拍 oracle） | Go 原型保留为可执行规格与 CI 回归基线 |
 
-关于“是否自研 Rust 数据面”：ADR-0001 的 Rust 方案可作为 Envoy 无法覆盖部分的备选，但不应先入为主全量自研。**先做 Envoy + ext_proc 的显式代理与同 netns POC；通过后把 Envoy 定位为主数据面，Rust 只承担 redirector/init 等薄适配器。** Go 原型继续作为协议测试基线，避免双实现长期并存。
+关于“是否自研数据面”：**默认不自研代理**。先做 agentgateway 显式 CONNECT + dynamicCa + 外部策略/凭证适配器的 POC，覆盖 HTTPS、WebSocket、gRPC；不足部分再用 Envoy 或薄适配器补齐。ADR-0001 的 Rust 自研方案降为 Envoy/agentgateway 无法覆盖时的备选。显式代理模式下 HA 由 Service/LB 或代理地址列表承担，不需要 redirector failover；下面双 DaemonSet/redirector 内容仅适用于可选透明模式。
 
 **DaemonSet 模式下的多副本高可用**：
 
@@ -139,8 +140,8 @@
 1. **Phase 0.5（本次已交付）**：原型可执行规格 + 14 项 e2e 用例 + Envoy 边界对比记录；将 `e2e/run-e2e.sh` 接入 CI（Docker-in-Docker 或 privileged runner）。
 2. **Phase 1（MVP，建议 3~4 周）**：
    - 控制面 Go：`EgressPolicy` / `CredentialProvider` / `CredentialSet` / `CredentialRuleSet` CRD、Webhook 注入 redirector+init、CA/证书、快照编译与 gRPC 推送（先单副本+本地文件/内存快照即可）。
-   - 数据面：先做 **Envoy + ext_proc 适配器** 最小 POC，覆盖显式 CONNECT 与同 netns 透明两种入口；用本次 e2e 场景作为行为验收。Rust 自研数据面仅在 Envoy 无法满足（如动态 MITM 证书/跨 netns 透明适配）时启动，范围限定为缺口部分。
-   - K8s 端到端：优先在 kind/k3s 上验证 **DaemonSet（hostPort:15080）+ redirector** 拓扑；记录 Pod 启动耗时、并发连接、`iptables` 规则与 Cilium CNP 兼容性；验证双 DaemonSet/双端口 failover 与滚动升级；同时保留 Service 模式作为回退。
+   - 数据面：先做 **agentgateway 显式 CONNECT + dynamicCa + 外部策略/凭证适配器** 最小 POC，覆盖 HTTPS（MITM）、WebSocket（Upgrade）、gRPC（HTTP/2）；用本次 e2e 场景作为行为验收。Envoy 作为对照，Pod 内透明 sidecar 作为客户端不认代理变量时的兜底。
+   - K8s 端到端：优先在 kind/k3s 上验证 **显式代理（DaemonSet 或 Service）+ `HTTP_PROXY`/`HTTPS_PROXY` 注入** 拓扑；记录 Pod 启动耗时、并发连接、Cilium CNP 兼容性；验证多副本 HA 与滚动升级。透明 redirector 模式仅在客户端不认代理变量时再验证。
 3. **Phase 1.5（加固与边界测试）**：
    - 引入业界对照边界用例：Envoy（PROXY/TLV/original_dst 行为对照）、agentgateway（token exchange/DPoP/MCP 语义对照）、mitmproxy（异常 TLS 脚本对照）；覆盖 QUIC/UDP443、IPv6、metadata、直连 IP、SNI/Host 伪造、DNS 重绑定、chunked 走私、401 刷新重放、SSE/HTTP2、慢连接/大 header。
    - 压测与长稳：Envoy+ext_proc、Go 原型与（若需要）Rust 适配器的 RSS/CPU/p99/连接数/证书缓存命中对比，补齐设计 03 §12 目标。
