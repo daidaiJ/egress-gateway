@@ -1,0 +1,30 @@
+{
+  "identities": {
+    "team-a/research-agent": {
+      "deny": [
+        {"name": "deny-blocked", "hosts": ["blocked.example.test"]}
+      ],
+      "allow": [
+        {"name": "allow-api", "hosts": ["api.example.test"], "pathPrefixes": ["/v1"], "methods": ["POST", "GET"], "credentialRuleSet": "api-creds", "requireCredentials": true},
+        {"name": "allow-health", "hosts": ["api.example.test"], "pathPrefixes": ["/health"], "methods": ["GET"]},
+        {"name": "allow-api2", "hosts": ["api2.example.test"], "pathPrefixes": ["/v1"], "methods": ["GET"], "credentialRuleSet": "placeholder-creds"}
+      ],
+      "credentialRuleSets": {
+        "api-creds": {
+          "rules": [
+            {"host": "api.example.test", "pathPrefixes": ["/v1"], "methods": ["POST", "GET"], "credentials": ["openai-token"]}
+          ]
+        },
+        "placeholder-creds": {
+          "rules": [
+            {"host": "api2.example.test", "pathPrefixes": ["/v1"], "methods": ["GET"], "credentials": ["api2-key"]}
+          ]
+        }
+      }
+    }
+  },
+  "credentials": {
+    "openai-token": {"header": "Authorization", "prefix": "Bearer ", "mode": "overwrite", "value": "REAL-OPENAI-TOKEN"},
+    "api2-key": {"header": "X-Api-Key", "prefix": "", "mode": "placeholder", "placeholder": "aegress:api2", "value": "REAL-API2-KEY"}
+  }
+}

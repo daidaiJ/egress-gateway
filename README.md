@@ -98,6 +98,7 @@ flowchart LR
 | 文档 | 内容 |
 | --- | --- |
 | [调研：参考项目与标准](docs/research/01-landscape.md) | OpenShell、OpenKruise Agents、kagent、agentgateway、Envoy AI Gateway、Kuadrant/Istio、Cilium、CB4A/WAG、OAuth/OIDC/SPIFFE 的事实梳理与对比 |
+| [调研 02：方案评估与最小原型验证](docs/research/02-prototype-evaluation.md) | 对 `方案.md` 的逐条核对、Go 最小原型 14/14 场景 e2e、Envoy PROXY v2/TLV 边界对比、延迟基线、落地选型与后续路线 |
 | [设计 00：总览与请求全链路](docs/design/00-overview.md) | 沙箱/运行时定位、组件职责、两种部署模式、一次 HTTPS 请求的完整生命周期、与 Cilium 的边界 |
 | [设计 01：身份与凭证经纪](docs/design/01-identity-and-credentials.md) | 域内身份验签、Token Exchange、刷新与缓存、CRD 草案（Provider / Set / RuleSet）、可选发送方约束（DPoP / mTLS 绑定令牌）、交互式 SSO 的边界 |
 | [设计 02：L7 策略模型](docs/design/02-policy-model.md) | 黑白名单语义、TLS 拦截判定、凭证规则集精确绑定、MCP 匹配、YAML 示例、与参考项目的取舍 |
@@ -105,6 +106,7 @@ flowchart LR
 | [设计 04：Go 控制面与 Cilium 集成](docs/design/04-control-plane-and-cilium.md) | 控制面组件与 leader 单写者、Webhook 注入细节、CA/CSR/轮换、Snapshot 分块与 Manifest proto、gRPC watch 增量推送/压缩/ACK/NACK/续租、Refresh 单写者、控制面 pprof/Pyroscope、Cilium 责任矩阵与 CNP 模板、两种模式注意点 |
 | [设计 05：安全、可靠性与路线图](docs/design/05-security-reliability-roadmap.md) | 沙箱威胁模型、fail-closed 语义、可观测性与剖析边界、分阶段路线图、验收标准、待确认问题 |
 | [ADR 目录](docs/adr/README.md) | 5 个关键架构决策记录（Go/Rust 分工与 gRPC 快照 watch、无 WASM、凭证经纪与发送方约束、Cilium 分工、deny 优先） |
+| [原型：mini-gateway](prototypes/mini-gateway/README.md) | 最小 Go 网关 + redirector 原型，e2e/基准/Envoy 对照脚本 |
 
 ## 规划中的仓库结构（实现阶段）
 
