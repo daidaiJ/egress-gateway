@@ -5,7 +5,7 @@
 
 ## 1. 结论
 
-1. **总方向正确，范围收窄到 80/443 透明纳管的 HTTP 层网关**：Pod init 的 iptables 把 80/443 DNAT/REDIRECT 到**本节点出口网关（DaemonSet，hostNetwork/hostPort）**；443 由网关读取 TLS ClientHello 的 SNI、现签叶证书完成 TLS 终止，80 直接按 HTTP Host 头处理，随后做 HTTP 层策略与凭证注入并重新发起上游连接。不需要 redirector、PROXY v2、TLV、自定义隧道或 `SO_ORIGINAL_DST`；**仅在必须强制拦截出集群 L7 流量时才注入边车代理**；边车必须轻且快、职责单一：只做 L4 转发（可选 SNI 分流）到节点网关，不终止 TLS/不解析 HTTP/不持凭证；候选 Envoy 最小静态配置或 Rust 薄转发器（见 §5.1）。
+1. **总方向正确，范围收窄到 80/443 透明纳管的 HTTP 层网关**：Pod init 的 iptables 把 80/443 DNAT/REDIRECT 到**本节点出口网关（DaemonSet，hostNetwork/hostPort）**；443 由网关读取 TLS ClientHello 的 SNI、现签叶证书完成 TLS 终止，80 直接按 HTTP Host 头处理，随后做 HTTP 层策略与凭证注入并重新发起上游连接。不需要 redirector、PROXY v2、TLV、自定义隧道或 `SO_ORIGINAL_DST`；**默认不需要边车**（iptables DNAT 到节点网关即可）；**仅当必须强制拦截所有出集群 L7 流量**且需要本地检查时才额外注入轻量单一职责边车（只做 L4 转发/可选 SNI 分流到节点网关，不终止 TLS/不解析 HTTP/不持凭证；候选 Envoy 最小静态配置或 Rust 薄转发器，见 §5.1）。
 2. **`方案.md` 的转发细节有两处事实错误**，按它选型会在落地时踩坑：
    - **“DaemonSet 可直接用 iptables REDIRECT 把 Pod 流量交给 hostPort/hostNetwork 网关，保留 `SO_ORIGINAL_DST`”不成立**，但最终方案**不需要 `SO_ORIGINAL_DST`**：`SO_ORIGINAL_DST` 只在执行 REDIRECT/DNAT 的同一 network namespace 内有效；Pod netns 里 iptables DNAT 到节点网关后，网关只按 443 的 SNI / 80 的 Host 识别目标即可。原“必须 Pod 内 redirector + 隧道”的结论仅针对需要原始目的 IP 的通用透明代理；限定 80/443 HTTP 层后不需要 redirector。
    - **“Deployment+Service 经 SNAT 丢失真实源 Pod IP，无法鉴权”不成立**：本方案不靠源 IP 鉴权；身份优先用 Cilium identity/SPIFFE mTLS，过渡期可用节点本地 Pod IP→ServiceAccount 短期映射。节点级 DaemonSet 网关在 DNAT 后同样只看到节点侧流量，必须用工作负载身份而不是 Pod IP 作为长期唯一依据。
@@ -17,7 +17,7 @@
    - **Squid `ssl_bump` / mitmproxy**：只用于异常 TLS/透明 POC 对照；不计入生产数据面。
    - **Go mini-gateway 原型**：保留为协议对拍/CI 回归基线，可用于验证策略与凭证注入语义。
 5. **自研最小原型可行**：Go 写的 mini-gateway 在隔离容器内完成了两套验证：早期透明隧道链路 14/14 通过；最终 **transparent 80/443 模式 6/6 通过**（iptables REDIRECT 443/80 → 网关：SNI 现签叶证书 + TLS 终止、HTTP/2 协商、HTTP 明文 Host、deny-overrides 策略、凭证 overwrite 注入、preflight 拒绝、审计事件）。叶证书 `CN=api.example.test` 且链到 workload root（`Verify return code: 0`）。
-6. **落地建议**：**80/443 透明纳管 + 节点网关**。Pod init iptables DNAT 80/443 到节点 DaemonSet 网关；443 用 SNI 现签叶证书终止 TLS，80 用 Host；不需要 redirector/PROXY v2/自定义隧道。数据面首选 **agentgateway（Apache-2.0，Rust）**，Envoy 作为对照/备选；策略与凭证注入由进程外 extAuthz/适配器或 agentgateway 策略承接。高密度用 DaemonSet（hostNetwork/hostPort），多副本/双实例端口做 HA；仅在必须强制拦截出集群 L7 流量时再注入轻量单一职责边车（Envoy 最小静态配置或 Rust 薄转发器，仅 L4 转发到节点网关）。Go 控制面不变。详见 §5。
+6. **落地建议**：**80/443 透明纳管 + 节点网关**。Pod init iptables DNAT 80/443 到节点 DaemonSet 网关；443 用 SNI 现签叶证书终止 TLS，80 用 Host；不需要 redirector/PROXY v2/自定义隧道。数据面首选 **agentgateway（Apache-2.0，Rust）**，Envoy 作为对照/备选；策略与凭证注入由进程外 extAuthz/适配器或 agentgateway 策略承接。高密度用 DaemonSet（hostNetwork/hostPort），多副本/双实例端口做 HA；默认不注入边车；仅在必须强制拦截所有出集群 L7 流量且节点网关无法覆盖时，才注入轻量单一职责边车（Envoy 最小静态配置或 Rust 薄转发器，仅 L4 转发到节点网关）。Go 控制面不变。详见 §5。
 
 ## 2. 对 `方案.md` 的逐条核对
 
@@ -79,7 +79,7 @@
 - **目标识别**：443 读取 ClientHello 的 SNI，80 读取 HTTP `Host` 头；**不需要 `SO_ORIGINAL_DST`、PROXY v2、TLV、redirector 或自定义隧道**。无 SNI 的 HTTPS 或非法 Host 默认拒绝（fail-closed）。
 - **TLS 终止**：网关用内部 CA 按 SNI 现签叶证书（缓存 + TTL）终止 TLS，再按 HTTP/1.1、HTTP/2（gRPC）、WebSocket Upgrade 做 L7 策略、凭证注入后重新发起到上游的 TLS/HTTP 连接（`backendTLS`）。证书私钥只在网关侧；沙箱只信任 workload 根 CA 公钥。
 - **身份**：透明模式没有 redirector 携带 JWT，身份来源优先用 Cilium/节点侧可验证的工作负载身份（如 Cilium identity、SPIFFE mTLS）；过渡期可用节点本地 Pod IP→ServiceAccount 映射做短期缓存，需接受 Pod IP 复用风险并尽快替换。策略模型仍按身份 + host + path + method 生效。
-- **边车代理**：只有“必须强制拦截出集群的 L7 流量”且节点网关无法覆盖时才给 Pod 注入边车代理；**边车职责单一、必须轻且快**：只做 Pod 内 80/443 的 L4 转发（可选 SNI 分流）到节点网关，不终止 TLS、不解析 HTTP、不持凭证、不跑策略插件。候选两个：**Envoy 最小静态配置**（不使用 xDS/Istio 默认过滤器栈；单 listener + `tcp_proxy` 或 `tls_inspector` + `sni_cluster` + 节点网关 cluster；关闭 admin/精简 stats、降低 `--concurrency`）与 **Rust 薄转发器**（复用网关工作区，tokio/hyper 或纯 TCP 转发，连接排空/超时/最小指标自实现）。Phase 1 先用 Envoy 最小静态配置落地并压测，若高密度节点 RSS/CPU 超出预算再切 Rust 薄转发器，节点网关协议不变。
+- **边车代理（仅例外情况）**：**默认不需要边车**——Pod 内 iptables DNAT 80/443 到节点网关已经完成纳管，这是默认形态。**只有当“必须强制拦截所有出集群的 L7 流量”（例如不允许任何 Pod 绕过节点网关、或目标环境要求每条出站连接都经过本地 L7 检查）且节点网关无法覆盖时，才额外注入边车代理**；边车职责单一、必须轻且快：只做 Pod 内 80/443 的 L4 转发（可选 SNI 分流）到节点网关，不终止 TLS、不解析 HTTP、不持凭证、不跑策略插件。候选：**Envoy 最小静态配置**（不使用 xDS/Istio 默认过滤器栈；单 listener + `tcp_proxy` 或 `tls_inspector` + `sni_cluster` + 节点网关 cluster；关闭 admin/精简 stats、降低 `--concurrency`）与 **Rust 薄转发器**（复用网关工作区，tokio/hyper 或纯 TCP 转发）。控制面只在策略显式要求强制 L7 拦截时才注入边车；否则零额外容器。
 - **部署与 HA**：节点网关用 DaemonSet（hostNetwork 或 hostPort），高密度复用证书缓存/上游连接池/策略快照；每节点跑两个实例（不同端口）或由 Service/LB 做多副本高可用。Pod 内 iptables 指向节点 IP 的网关端口；网关自身出站流量不在 Pod netns，不会回环。Cilium CNP 阻断沙箱除 DNS/网关端口外的直连出口。
 
 | 层 | 选择 | 理由 |
@@ -91,8 +91,10 @@
 | 身份 | Cilium identity / SPIFFE mTLS（推荐）；过渡期节点本地 Pod IP→SA 缓存 | 没有 redirector 携带 JWT；不用源 IP 作为长期唯一依据 |
 | 控制面 | Go（CRD、Webhook 注入 iptables/信任 CA、快照推送、凭证刷新单写者） | 现有设计 04 不变；去掉隧道相关字段 |
 | 凭证经纪 | 进程外适配器或 agentgateway 策略：staticSecret、OAuth2 client credentials、race 8693 token exchange、refresh 单写者 | 凭证不落沙箱；与 ADR-0002/0003 一致 |
-| 边车代理 | **仅强制 L7 拦截时注入**；轻且快、单一职责（L4 转发/可选 SNI 分流到节点网关，不终止 TLS、不解析 HTTP、不持凭证）；候选：**Envoy 最小静态配置**（Phase 1 先行）或 **Rust 薄转发器**（高密度备选） | 避免 agentgateway 全量能力、Python 代理或重组件；Envoy 即 Istio 默认边车，成熟但与纯 Rust 转发器做 RSS/CPU/p99 实测对比后定最终首选 |
+| 边车代理 | **默认不注入**（Pod iptables DNAT 80/443 → 节点网关即可）；**仅当必须强制拦截所有出集群 L7 流量**且节点网关无法覆盖时注入；边车只做 L4 转发/可选 SNI 分流到节点网关，不终止 TLS、不解析 HTTP、不持凭证；候选 **Envoy 最小静态配置**（Phase 1 先行）或 **Rust 薄转发器**（高密度备选） | 避免默认多一个容器；只有“所有出集群 L7 流量必须本地强制拦截”这一例外才支付边车成本 |
 | 参考/对照 | Envoy（对照）、Squid/mitmproxy（异常 TLS POC）、Go mini-gateway（协议对拍） | 不做默认数据面 |
+
+**为什么默认不用边车**：Pod 内 iptables DNAT 80/443 已经把出站 HTTP/HTTPS 流量导向节点网关；TLS 终止、SNI 现签、策略与凭证注入都在节点网关完成。再加一个边车只重复 L4 转发，没有功能收益，还增加每 Pod RSS、启动延迟和运维面。所以边车只在“策略要求强制拦截所有出集群 L7 流量、必须本地检查后才放行”的例外场景使用。
 
 **边车代理轻量化边界（Phase 1 验证项）**：
 
