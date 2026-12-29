@@ -19,18 +19,22 @@ import (
 )
 
 type GatewayConfig struct {
-	ListenAddr       string
-	ServingCertFile  string
-	ServingKeyFile   string
-	MITMCertFile     string
-	MITMKeyFile      string
-	JWKSFile         string
-	Issuer           string
-	Audience         string
-	PolicyFile       string
-	UpstreamCAFile   string
-	AuditLog         io.Writer
-	HandshakeTimeout time.Duration
+	ListenAddr          string
+	ServingCertFile     string
+	ServingKeyFile      string
+	MITMCertFile        string
+	MITMKeyFile         string
+	JWKSFile            string
+	Issuer              string
+	Audience            string
+	PolicyFile          string
+	UpstreamCAFile      string
+	AuditLog            io.Writer
+	HandshakeTimeout    time.Duration
+	Mode                string
+	TransparentIdentity string // namespace/serviceAccount for transparent mode
+	TLSListenAddr       string // transparent mode: TLS(443) listener, default ListenAddr
+	HTTPListenAddr      string // transparent mode: HTTP(80) listener
 }
 
 type Gateway struct {
@@ -45,6 +49,9 @@ type Gateway struct {
 
 	transports sync.Map
 	metrics    gatewayMetrics
+
+	mode     string
+	identity *Identity
 }
 
 type gatewayMetrics struct {
@@ -61,6 +68,7 @@ type connMeta struct {
 	identity *Identity
 	origDst  net.TCPAddr
 	sni      string
+	clientIP net.IP
 }
 
 func NewGateway(cfg GatewayConfig) (*Gateway, error) {
@@ -94,6 +102,26 @@ func NewGateway(cfg GatewayConfig) (*Gateway, error) {
 	if cfg.HandshakeTimeout <= 0 {
 		cfg.HandshakeTimeout = 10 * time.Second
 	}
+	mode := cfg.Mode
+	if mode == "" {
+		mode = "tunnel"
+	}
+	if mode != "tunnel" && mode != "transparent" {
+		return nil, fmt.Errorf("unsupported mode %q", mode)
+	}
+	var transparentIdentity *Identity
+	if mode == "transparent" {
+		parts := strings.SplitN(cfg.TransparentIdentity, "/", 2)
+		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+			return nil, fmt.Errorf("transparent mode requires --transparent-identity namespace/serviceaccount")
+		}
+		transparentIdentity = &Identity{
+			Namespace:      parts[0],
+			ServiceAccount: parts[1],
+			Subject:        "system:serviceaccount:" + parts[0] + ":" + parts[1],
+			Issuer:         cfg.Issuer,
+		}
+	}
 	return &Gateway{
 		cfg:      cfg,
 		verifier: verifier,
@@ -103,10 +131,31 @@ func NewGateway(cfg GatewayConfig) (*Gateway, error) {
 		upstream: upstreamCA,
 		audit:    NewAuditLogger(cfg.AuditLog),
 		serving:  serving,
+		mode:     mode,
+		identity: transparentIdentity,
 	}, nil
 }
 
 func (g *Gateway) Serve(ctx context.Context) error {
+	if g.mode == "transparent" {
+		tlsAddr := g.cfg.TLSListenAddr
+		if tlsAddr == "" {
+			tlsAddr = g.cfg.ListenAddr
+		}
+		httpAddr := g.cfg.HTTPListenAddr
+		if httpAddr == "" {
+			httpAddr = tlsAddr
+		}
+		errCh := make(chan error, 2)
+		go func() { errCh <- g.serveTransparentListener(ctx, tlsAddr, true) }()
+		if httpAddr != tlsAddr {
+			go func() { errCh <- g.serveTransparentListener(ctx, httpAddr, false) }()
+		} else {
+			// Same listener handles both 443 (TLS) and 80 (plain) based on SO_ORIGINAL_DST.
+		}
+		<-ctx.Done()
+		return <-errCh
+	}
 	ln, err := net.Listen("tcp", g.cfg.ListenAddr)
 	if err != nil {
 		return err
@@ -126,6 +175,32 @@ func (g *Gateway) Serve(ctx context.Context) error {
 		}
 		g.metrics.accepted.Add(1)
 		go g.handle(ctx, raw)
+	}
+}
+
+// serveTransparentListener accepts connections redirected by iptables.
+// When tlsOnly is true the listener is the TLS(443) port; false is plain HTTP(80).
+// If both ports use the same listener, origDst port selects the path.
+func (g *Gateway) serveTransparentListener(ctx context.Context, addr string, tlsOnly bool) error {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	defer ln.Close()
+	go func() {
+		<-ctx.Done()
+		ln.Close()
+	}()
+	for {
+		raw, err := ln.Accept()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		g.metrics.accepted.Add(1)
+		go g.handleTransparent(ctx, raw, tlsOnly)
 	}
 }
 
@@ -280,9 +355,13 @@ func (g *Gateway) handleRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	g.metrics.requests.Add(1)
+	subject := ""
+	if meta.identity != nil {
+		subject = meta.identity.Subject
+	}
 	ev := AuditEvent{
 		Event:   "http_request",
-		Subject: meta.identity.Subject,
+		Subject: subject,
 		OrigDst: meta.origDst.String(),
 		SNI:     meta.sni,
 		Method:  r.Method,
@@ -298,6 +377,10 @@ func (g *Gateway) handleRequest(w http.ResponseWriter, r *http.Request) {
 		g.writeDeny(w, &ev, http.StatusForbidden, "host_sni_mismatch", "host_sni_mismatch", start, 0)
 		return
 	}
+	if meta.origDst.Port == 80 && host == "" {
+		g.writeDeny(w, &ev, http.StatusBadRequest, "bad_host", "bad_host", start, 0)
+		return
+	}
 	rawPath := r.URL.EscapedPath()
 	if rawPath == "" {
 		rawPath = "/"
@@ -310,6 +393,10 @@ func (g *Gateway) handleRequest(w http.ResponseWriter, r *http.Request) {
 	ev.Host = host
 	ev.Path = canonPath
 
+	if meta.identity == nil {
+		g.writeDeny(w, &ev, http.StatusForbidden, "identity_missing", "identity_missing", start, 0)
+		return
+	}
 	identityKey := meta.identity.Namespace + "/" + meta.identity.ServiceAccount
 	req := Request{Host: host, Path: canonPath, Method: strings.ToUpper(r.Method)}
 	decision := g.policy.Evaluate(identityKey, req)
@@ -361,12 +448,19 @@ func (g *Gateway) handleRequest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	upstreamHost := host
-	if port != "" && port != "443" {
+	if port != "" && port != "443" && port != "80" {
 		upstreamHost = net.JoinHostPort(host, port)
 	}
 	outURL := *r.URL
-	outURL.Scheme = "https"
+	if meta.origDst.Port == 80 {
+		outURL.Scheme = "http"
+	} else {
+		outURL.Scheme = "https"
+	}
 	outURL.Host = upstreamHost
+	// Avoid using client Host header for dialing; transport dials the fixed node-local
+	// upstream address, while Host/TLS SNI are preserved from the validated host.
+	_ = upstreamHost
 	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, outURL.String(), r.Body)
 	if err != nil {
 		g.writeDeny(w, &ev, http.StatusBadRequest, "bad_request", decision.Rule, start, 0)
@@ -452,8 +546,14 @@ func (g *Gateway) transportFor(host string, dst net.TCPAddr) *http.Transport {
 		return v.(*http.Transport)
 	}
 	dialAddr := dst.String()
+	if isProtectedDst(dst) {
+		return &http.Transport{}
+	}
 	tr := &http.Transport{
 		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			if isProtectedDst(dst) {
+				return nil, fmt.Errorf("upstream address %s is protected", dialAddr)
+			}
 			d := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
 			return d.DialContext(ctx, "tcp", dialAddr)
 		},
@@ -480,4 +580,82 @@ func isHopByHop(k string) bool {
 		return true
 	}
 	return false
+}
+
+// handleTransparent accepts a connection redirected by iptables REDIRECT to the
+// node gateway (either the 443/TLS listener or the 80/HTTP listener). The target
+// host is derived from SNI (443) or the HTTP Host header (80); SO_ORIGINAL_DST is
+// intentionally not required.
+func (g *Gateway) handleTransparent(ctx context.Context, raw net.Conn, tlsOnly bool) {
+	defer raw.Close()
+	_ = raw.SetDeadline(time.Now().Add(g.cfg.HandshakeTimeout))
+	origDst := net.TCPAddr{Port: 443}
+	if tlsOnly {
+		origDst.Port = 443
+	} else {
+		origDst.Port = 80
+	}
+	if d, err := OriginalDst(raw); err == nil {
+		origDst = d
+	}
+	src, _ := raw.RemoteAddr().(*net.TCPAddr)
+	if src == nil {
+		return
+	}
+	if isProtectedDst(net.TCPAddr{IP: src.IP, Port: 443}) && src.IP != nil && src.IP.IsLoopback() {
+		// Local test clients are allowed; only destination addresses are restricted.
+	}
+	identity := g.identity
+	if identity == nil {
+		g.audit.Log(AuditEvent{Event: "identity_missing", OrigDst: origDst.String()})
+		return
+	}
+	identityKey := identity.Namespace + "/" + identity.ServiceAccount
+
+	if !tlsOnly || origDst.Port == 80 {
+		meta := &connMeta{identity: identity, origDst: origDst, clientIP: src.IP}
+		g.serveHTTP(raw, meta)
+		return
+	}
+
+	sni, prefix, err := PeekClientHello(raw)
+	if err != nil {
+		g.audit.Log(AuditEvent{Event: "tls_clienthello_invalid", Subject: identity.Subject, OrigDst: origDst.String(), Reason: err.Error()})
+		return
+	}
+	if sni == "" {
+		g.audit.Log(AuditEvent{Event: "tls_preflight_denied", Subject: identity.Subject, SNI: sni, OrigDst: origDst.String(), Decision: "deny", Reason: "missing_sni"})
+		g.metrics.preflightDenied.Add(1)
+		return
+	}
+	if !g.policy.PreflightAllowHost(identityKey, sni) {
+		g.metrics.preflightDenied.Add(1)
+		g.audit.Log(AuditEvent{Event: "tls_preflight_denied", Subject: identity.Subject, SNI: sni, OrigDst: origDst.String(), Decision: "deny"})
+		return
+	}
+	innerCfg := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		NextProtos: []string{"h2", "http/1.1"},
+		GetCertificate: func(chi *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			host := chi.ServerName
+			if host == "" {
+				return nil, fmt.Errorf("missing sni")
+			}
+			cert, err := g.certs.Get(host)
+			if err != nil {
+				return nil, err
+			}
+			return &cert, nil
+		},
+	}
+	inner := tls.Server(&prefixConn{Conn: raw, prefix: prefix}, innerCfg)
+	_ = raw.SetDeadline(time.Time{})
+	meta := &connMeta{identity: identity, origDst: origDst, sni: sni, clientIP: src.IP}
+	g.serveHTTP(inner, meta)
+}
+
+func (g *Gateway) serveHTTP(conn net.Conn, meta *connMeta) {
+	sl := &singleConnListener{conn: conn, done: make(chan struct{})}
+	srv := g.newHTTPServer(meta, sl)
+	_ = srv.Serve(sl)
 }

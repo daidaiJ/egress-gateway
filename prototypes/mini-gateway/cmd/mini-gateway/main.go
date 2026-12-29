@@ -47,7 +47,7 @@ func main() {
 
 func runGateway(args []string) error {
 	fs := flag.NewFlagSet("gateway", flag.ExitOnError)
-	listen := fs.String("listen", "0.0.0.0:15080", "gateway tunnel listen address")
+	listen := fs.String("listen", "0.0.0.0:15080", "gateway listen address")
 	servingCert := fs.String("serving-cert", "/etc/aegress-poc/serving.crt", "")
 	servingKey := fs.String("serving-key", "/etc/aegress-poc/serving.key", "")
 	mitmCert := fs.String("mitm-cert", "/etc/aegress-poc/mitm.crt", "")
@@ -57,20 +57,28 @@ func runGateway(args []string) error {
 	audience := fs.String("audience", "aegress", "expected JWT audience")
 	policy := fs.String("policy", "/etc/aegress-poc/policy.json", "")
 	upCA := fs.String("upstream-ca", "/etc/aegress-poc/public-ca.crt", "")
+	mode := fs.String("mode", "tunnel", "gateway mode: tunnel or transparent")
+	transparentIdentity := fs.String("transparent-identity", "", "namespace/serviceAccount for transparent mode")
+	tlsListen := fs.String("tls-listen", "", "transparent mode TLS(443) listen address (defaults to --listen)")
+	httpListen := fs.String("http-listen", "", "transparent mode HTTP(80) listen address")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	gw, err := poc.NewGateway(poc.GatewayConfig{
-		ListenAddr:      *listen,
-		ServingCertFile: *servingCert,
-		ServingKeyFile:  *servingKey,
-		MITMCertFile:    *mitmCert,
-		MITMKeyFile:     *mitmKey,
-		JWKSFile:        *jwks,
-		Issuer:          *issuer,
-		Audience:        *audience,
-		PolicyFile:      *policy,
-		UpstreamCAFile:  *upCA,
+		ListenAddr:          *listen,
+		ServingCertFile:     *servingCert,
+		ServingKeyFile:      *servingKey,
+		MITMCertFile:        *mitmCert,
+		MITMKeyFile:         *mitmKey,
+		JWKSFile:            *jwks,
+		Issuer:              *issuer,
+		Audience:            *audience,
+		PolicyFile:          *policy,
+		UpstreamCAFile:      *upCA,
+		Mode:                *mode,
+		TransparentIdentity: *transparentIdentity,
+		TLSListenAddr:       *tlsListen,
+		HTTPListenAddr:      *httpListen,
 	})
 	if err != nil {
 		return err
@@ -244,18 +252,22 @@ func runEcho(args []string) error {
 	listen := fs.String("listen", "0.0.0.0:10443", "listen address")
 	certFile := fs.String("cert", "/etc/aegress-poc/upstream.crt", "")
 	keyFile := fs.String("key", "/etc/aegress-poc/upstream.key", "")
+	plain := fs.Bool("plain-http", false, "serve plain HTTP instead of TLS")
 	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	cert, err := tls.LoadX509KeyPair(*certFile, *keyFile)
-	if err != nil {
 		return err
 	}
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {
 		return err
 	}
-	tlsLn := tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})
+	var serveLn net.Listener = ln
+	if !*plain {
+		cert, err := tls.LoadX509KeyPair(*certFile, *keyFile)
+		if err != nil {
+			return err
+		}
+		serveLn = tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})
+	}
 	handler := func(w http.ResponseWriter, r *http.Request) {
 		auth := r.Header.Get("Authorization")
 		xkey := r.Header.Get("X-Api-Key")
@@ -288,5 +300,5 @@ func runEcho(args []string) error {
 	}
 	srv := &http.Server{Handler: http.HandlerFunc(handler), ReadHeaderTimeout: 10 * time.Second}
 	fmt.Fprintf(os.Stderr, "echo upstream listening on %s\n", *listen)
-	return srv.Serve(tlsLn)
+	return srv.Serve(serveLn)
 }

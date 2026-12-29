@@ -1,6 +1,7 @@
-# Illustrative DaemonSet HA topology for the mini-gateway prototype.
-# Apply only to a test cluster: uses hostPort 15080/15081 and a demo ConfigMap.
-# In production, policy/JWKS/certs come from Secrets and the control plane.
+# Illustrative node-local transparent gateway (HTTP/HTTPS only).
+# Pods run iptables DNAT in their own netns:
+#   443 -> <node-ip>:15080 (TLS, SNI-minted leaf cert)
+#    80 -> <node-ip>:15081 (plain HTTP, Host-based)
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -36,74 +37,37 @@ data:
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
-  name: aegress-gateway-a
+  name: aegress-gateway
   namespace: aegress-system
-  labels: {app.kubernetes.io/name: aegress-gateway, replica: a}
+  labels: {app.kubernetes.io/name: aegress-gateway}
 spec:
   selector:
-    matchLabels: {app.kubernetes.io/name: aegress-gateway, replica: a}
+    matchLabels: {app.kubernetes.io/name: aegress-gateway}
   updateStrategy:
     type: RollingUpdate
     rollingUpdate: {maxUnavailable: 0}
   template:
     metadata:
-      labels:
-        app.kubernetes.io/name: aegress-gateway
-        replica: a
+      labels: {app.kubernetes.io/name: aegress-gateway}
     spec:
+      hostNetwork: true
       terminationGracePeriodSeconds: 30
       containers:
       - name: gateway
         image: aegress-mini-gateway:dev
         args:
         - gateway
+        - --mode=transparent
+        - --transparent-identity=team-a/research-agent
         - --listen=0.0.0.0:15080
-        ports:
-        - {name: tunnel-a, containerPort: 15080, hostPort: 15080, protocol: TCP}
+        - --tls-listen=0.0.0.0:15080
+        - --http-listen=0.0.0.0:15081
+        volumeMounts:
+        - name: config
+          mountPath: /etc/aegress-poc
+          readOnly: true
         readinessProbe:
           tcpSocket: {port: 15080}
-        volumeMounts:
-        - name: config
-          mountPath: /etc/aegress-poc
-          readOnly: true
-      volumes:
-      - name: config
-        configMap:
-          name: aegress-gateway-config
----
-apiVersion: apps/v1
-kind: DaemonSet
-metadata:
-  name: aegress-gateway-b
-  namespace: aegress-system
-  labels: {app.kubernetes.io/name: aegress-gateway, replica: b}
-spec:
-  selector:
-    matchLabels: {app.kubernetes.io/name: aegress-gateway, replica: b}
-  updateStrategy:
-    type: RollingUpdate
-    rollingUpdate: {maxUnavailable: 0}
-  template:
-    metadata:
-      labels:
-        app.kubernetes.io/name: aegress-gateway
-        replica: b
-    spec:
-      terminationGracePeriodSeconds: 30
-      containers:
-      - name: gateway
-        image: aegress-mini-gateway:dev
-        args:
-        - gateway
-        - --listen=0.0.0.0:15081
-        ports:
-        - {name: tunnel-b, containerPort: 15081, hostPort: 15081, protocol: TCP}
-        readinessProbe:
-          tcpSocket: {port: 15081}
-        volumeMounts:
-        - name: config
-          mountPath: /etc/aegress-poc
-          readOnly: true
       volumes:
       - name: config
         configMap:

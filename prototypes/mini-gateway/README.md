@@ -16,36 +16,23 @@
 - `policy.example.json`：示例策略（team-a/research-agent）
 - `e2e/`
   - `run-e2e.sh`：在单容器内跑完整链路（14 项断言）
-  - `run-daemonset-e2e.sh`：跨 netns 的 DaemonSet 拓扑（Pod 内 redirector + 节点级网关）
-  - `run-ha-e2e.sh`：双网关实例的主备 failover（`--gateway-addr a,b`）
-  - `run-bench.sh`、`bench.py`：直连上游 vs 经网关的延迟基线
-  - `envoy/`：Envoy PROXY v2/TLV 边界对比（`run.sh` + `envoy.yaml` + 客户端）
+  - `run-e2e.sh`：80/443 透明网关端到端验证（6 项断言 + SNI 叶证书校验）
 
 ## 运行
 
-依赖：Linux、Docker（`--cap-add NET_ADMIN --cap-add NET_RAW`）、Go ≥ 1.24（仅重新编译时需要）。
+依赖：Linux、Docker（`--cap-add NET_ADMIN --cap-add NET_RAW`）、Go ≥ 1.24（仅重新编译时需要）、openssl（证书校验）。
 
 ```bash
 # 编译 Linux 二进制
 cd prototypes/mini-gateway
 GOOS=linux GOARCH=amd64 go build -o bin/mini-gateway-linux ./cmd/mini-gateway
 
-# 将 bin/mini-gateway-linux、policy.example.json、e2e/run-e2e.sh 放进一个可写目录（如容器的 /tmp/run）
+# 把 bin/mini-gateway-linux、policy.example.json、e2e/run-e2e.sh 放进可写目录（如容器 /tmp/run）
 WORK=/tmp/run bash e2e/run-e2e.sh
-WORK=/tmp/run bash e2e/run-bench.sh
-
-# DaemonSet 拓扑（Pod 内 redirector -> 节点网关 hostPort）
-WORK=/tmp/run bash e2e/run-daemonset-e2e.sh
-
-# 双实例主备 failover
-WORK=/tmp/run bash e2e/run-ha-e2e.sh
-
-# Envoy 边界对比：需要 higress/gateway:2.1.9-envoy136 镜像（内含 Envoy 1.36.4）
-bash e2e/envoy/run.sh /tmp/envoy-dir /tmp/pki-dir
 ```
 
 说明：
-- `run-e2e.sh` 会在容器内创建 `gwuser` 低权限用户，网关与上游以该用户运行；iptables 匹配 `--uid-owner` 与 `--mark 1` 放行其出站，其余 443 流量 REDIRECT 到 redirector。
-- DaemonSet 模式下每个节点运行两个实例（hostPort 15080/15081），redirector 的 `AEGRESS_GATEWAY_ADDR` 用逗号分隔实现建连失败切换；见 `deploy/daemonset-ha.yaml` 示意清单。
-- 所有测试产物都在容器内，退出即清理；不需要 Kubernetes。
-- 实测结果与评估结论见 [`docs/research/02-prototype-evaluation.md`](../../docs/research/02-prototype-evaluation.md)。
+- 透明模式只处理 TCP 443/80：Pod 内 iptables REDIRECT 443 到网关 TLS 端口（15080）、80 到 HTTP 端口（15081）；443 读取 ClientHello SNI 并用内部 CA 现签叶证书终止 TLS，80 读取 Host 头，随后做策略与凭证注入；不依赖 `SO_ORIGINAL_DST` 或任何自定义隧道。
+- `e2e/run-e2e.sh` 在容器内创建低权限 `gwuser` 运行网关/上游，iptables 按 UID 排除网关自身出站；覆盖 HTTPS POST 凭证注入、HTTP/2 协商、HTTPS 403、blocked 主机 TLS 预检拒绝、HTTP/80 放行与拒绝，以及叶证书链校验。
+- `deploy/daemonset.yaml` 是节点级部署示意（hostNetwork DaemonSet，443→15080、80→15081）。
+- 实测结果与选型见 [`docs/research/02-prototype-evaluation.md`](../../docs/research/02-prototype-evaluation.md)。
