@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -83,7 +84,7 @@ func runGateway(args []string) error {
 func runRedirector(args []string) error {
 	fs := flag.NewFlagSet("redirector", flag.ExitOnError)
 	listen := fs.String("listen", "127.0.0.1:15001", "in-pod REDIRECT listener")
-	gwAddr := fs.String("gateway-addr", "127.0.0.1:15080", "gateway address")
+	gwAddr := fs.String("gateway-addr", "127.0.0.1:15080", "gateway address(es), comma-separated for failover")
 	serverName := fs.String("gateway-server-name", "aegress-gateway", "gateway TLS server name")
 	caFile := fs.String("ca", "/etc/aegress-poc/control-ca.crt", "control CA for gateway server cert")
 	tokenFile := fs.String("token-file", "/etc/aegress-poc/token", "identity token file")
@@ -100,17 +101,26 @@ func runRedirector(args []string) error {
 		return err
 	}
 	token = []byte(trimSpace(string(token)))
+	var endpoints []string
+	for _, e := range strings.Split(*gwAddr, ",") {
+		if e = strings.TrimSpace(e); e != "" {
+			endpoints = append(endpoints, e)
+		}
+	}
+	if len(endpoints) == 0 {
+		return fmt.Errorf("no gateway address configured")
+	}
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(os.Stderr, "redirector listening on %s -> %s\n", *listen, *gwAddr)
+	fmt.Fprintf(os.Stderr, "redirector listening on %s -> %s\n", *listen, strings.Join(endpoints, ","))
 	for {
 		in, err := ln.Accept()
 		if err != nil {
 			return err
 		}
-		go handleRedirected(in, *gwAddr, *serverName, caPool, token, *mark)
+		go handleRedirected(in, endpoints, *serverName, caPool, token, *mark)
 	}
 }
 
@@ -125,7 +135,7 @@ func trimSpace(s string) string {
 	return s[i:j]
 }
 
-func handleRedirected(in net.Conn, gwAddr, serverName string, caPool *x509.CertPool, token []byte, mark int) {
+func handleRedirected(in net.Conn, endpoints []string, serverName string, caPool *x509.CertPool, token []byte, mark int) {
 	defer in.Close()
 	origDst, err := poc.OriginalDst(in)
 	if err != nil {
@@ -141,17 +151,31 @@ func handleRedirected(in net.Conn, gwAddr, serverName string, caPool *x509.CertP
 			return
 		}
 	}
-	raw, err := dialer.Dial("tcp", gwAddr)
-	if err != nil {
-		return
+	var tlsConn *tls.Conn
+	var lastErr error
+	for _, gwAddr := range endpoints {
+		raw, err := dialer.Dial("tcp", gwAddr)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		tc := tls.Client(raw, &tls.Config{
+			RootCAs:    caPool,
+			ServerName: serverName,
+			MinVersion: tls.VersionTLS12,
+		})
+		if err := tc.Handshake(); err != nil {
+			_ = raw.Close()
+			lastErr = err
+			continue
+		}
+		tlsConn = tc
+		break
 	}
-	defer raw.Close()
-	tlsConn := tls.Client(raw, &tls.Config{
-		RootCAs:    caPool,
-		ServerName: serverName,
-		MinVersion: tls.VersionTLS12,
-	})
-	if err := tlsConn.Handshake(); err != nil {
+	if tlsConn == nil {
+		if lastErr != nil {
+			fmt.Fprintf(os.Stderr, "redirector: all gateway endpoints failed: %v\n", lastErr)
+		}
 		return
 	}
 	defer tlsConn.Close()

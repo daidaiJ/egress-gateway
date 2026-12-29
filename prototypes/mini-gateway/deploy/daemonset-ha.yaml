@@ -1,0 +1,110 @@
+# Illustrative DaemonSet HA topology for the mini-gateway prototype.
+# Apply only to a test cluster: uses hostPort 15080/15081 and a demo ConfigMap.
+# In production, policy/JWKS/certs come from Secrets and the control plane.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: aegress-system
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: aegress-gateway-config
+  namespace: aegress-system
+data:
+  policy.json: |
+    {
+      "identities": {
+        "team-a/research-agent": {
+          "deny": [{"name": "deny-blocked", "hosts": ["blocked.example.test"]}],
+          "allow": [
+            {"name": "allow-api", "hosts": ["api.example.test"], "pathPrefixes": ["/v1"], "methods": ["POST", "GET"], "credentialRuleSet": "api-creds", "requireCredentials": true},
+            {"name": "allow-health", "hosts": ["api.example.test"], "pathPrefixes": ["/health"], "methods": ["GET"]}
+          ],
+          "credentialRuleSets": {
+            "api-creds": {
+              "rules": [{"host": "api.example.test", "pathPrefixes": ["/v1"], "methods": ["POST", "GET"], "credentials": ["openai-token"]}]
+            }
+          }
+        }
+      },
+      "credentials": {
+        "openai-token": {"header": "Authorization", "prefix": "Bearer ", "mode": "overwrite", "value": "REAL-OPENAI-TOKEN"}
+      }
+    }
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: aegress-gateway-a
+  namespace: aegress-system
+  labels: {app.kubernetes.io/name: aegress-gateway, replica: a}
+spec:
+  selector:
+    matchLabels: {app.kubernetes.io/name: aegress-gateway, replica: a}
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 0}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: aegress-gateway
+        replica: a
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+      - name: gateway
+        image: aegress-mini-gateway:dev
+        args:
+        - gateway
+        - --listen=0.0.0.0:15080
+        ports:
+        - {name: tunnel-a, containerPort: 15080, hostPort: 15080, protocol: TCP}
+        readinessProbe:
+          tcpSocket: {port: 15080}
+        volumeMounts:
+        - name: config
+          mountPath: /etc/aegress-poc
+          readOnly: true
+      volumes:
+      - name: config
+        configMap:
+          name: aegress-gateway-config
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: aegress-gateway-b
+  namespace: aegress-system
+  labels: {app.kubernetes.io/name: aegress-gateway, replica: b}
+spec:
+  selector:
+    matchLabels: {app.kubernetes.io/name: aegress-gateway, replica: b}
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 0}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: aegress-gateway
+        replica: b
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+      - name: gateway
+        image: aegress-mini-gateway:dev
+        args:
+        - gateway
+        - --listen=0.0.0.0:15081
+        ports:
+        - {name: tunnel-b, containerPort: 15081, hostPort: 15081, protocol: TCP}
+        readinessProbe:
+          tcpSocket: {port: 15081}
+        volumeMounts:
+        - name: config
+          mountPath: /etc/aegress-poc
+          readOnly: true
+      volumes:
+      - name: config
+        configMap:
+          name: aegress-gateway-config
