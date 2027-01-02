@@ -12,6 +12,8 @@
 
 ## 2. 参考项目
 
+> 按项目拆分的实现级参考原型（nono、OpenSandbox、CubeSandbox、Infisical agent-vault、strands-agents/box、smolvm、OpenKruise Agents 2026 proposals）见 [参考原型专题索引](reference/README.md)；本节保留 Phase 0 的基线调研与横向取舍。
+
 ### 2.1 NVIDIA OpenShell
 
 **定位**：面向自主 Agent 的安全运行时。Gateway 是控制面，每个 sandbox 由 compute driver 拉起 workload + trusted supervisor，通过 kernel 隔离（Landlock、seccomp user notification 等）约束文件/进程/网络，并由 supervisor 执行网络策略与凭证替换。
@@ -65,6 +67,8 @@ app container -> traffic-proxy (in-pod L4, kernel-side deny) -> egress gateway (
 - `mcpToolPolicy` 的工具级白名单值得纳入 L7 模型（`match.mcp.methods/tools`）。
 - OpenKruise Agents 的凭证注入止步于 **K8s Secret 静态值 + 模板**，没有解决“用域内身份向企业 IdP 换取短期凭证、自动刷新、按 identity 隔离缓存、复用凭证规则集”等问题，正是 Aegress 的差异化空间。
 - 文中也明确提示：只覆盖“经 gateway 路由的流量”，root / NET_ADMIN / SYS_ADMIN 容器可绕过 in-pod ACL，需要 Kubernetes NetworkPolicy / 主机防火墙配合——这直接支持我们用 Cilium CNP 作为 L4 护栏。
+
+> 延伸阅读：[参考原型：OpenKruise Agents](reference/openkruise-agents.md) 覆盖 v0.6 之后的 2026 proposal 系列（TLS 动作、`tcpRules`、Proxy API、OAuth2 `tokenTransformation`、HTTP Callout、Agent 身份与用户委托凭证、SPIFFE + RFC 8693、TrafficAccessToken 离线验签、虚拟接口重路由）及 `pkg/proxy` 实现边界。
 
 ### 2.3 kagent 1.x 与 Agent Substrate
 

@@ -99,6 +99,7 @@ flowchart LR
 | --- | --- |
 | [调研：参考项目与标准](docs/research/01-landscape.md) | OpenShell、OpenKruise Agents、kagent、agentgateway、Envoy AI Gateway、Kuadrant/Istio、Cilium、CB4A/WAG、OAuth/OIDC/SPIFFE 的事实梳理与对比 |
 | [调研 02：方案评估与最小原型验证](docs/research/02-prototype-evaluation.md) | 对 `方案.md` 的逐条核对、Go 最小原型 14/14 场景 e2e、Envoy PROXY v2/TLV 边界对比、延迟基线、落地选型与后续路线 |
+| [参考原型专题](docs/research/reference/README.md) | 按项目拆分的 7 篇参考原型专题：nono、OpenSandbox、CubeSandbox、Infisical agent-vault、strands-agents/box、smolvm、OpenKruise Agents（2026 proposals）——出口网关能力横向对比、实现的工程细节与对 Aegress 的启示 |
 | [设计 00：总览与请求全链路](docs/design/00-overview.md) | 沙箱/运行时定位、组件职责、两种部署模式、一次 HTTPS 请求的完整生命周期、与 Cilium 的边界 |
 | [设计 01：身份与凭证经纪](docs/design/01-identity-and-credentials.md) | 域内身份验签、Token Exchange、刷新与缓存、CRD 草案（Provider / Set / RuleSet）、可选发送方约束（DPoP / mTLS 绑定令牌）、交互式 SSO 的边界 |
 | [设计 02：L7 策略模型](docs/design/02-policy-model.md) | 黑白名单语义、TLS 拦截判定、凭证规则集精确绑定、MCP 匹配、YAML 示例、与参考项目的取舍 |
